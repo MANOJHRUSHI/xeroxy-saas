@@ -1,0 +1,66 @@
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+import pytest
+
+from app.core.config import DEFAULT_JWT_SECRET_KEY, Settings
+from app.main import app, create_app
+
+
+def test_app_boots_health_and_production_secret_check() -> None:
+    # 1. Default app boots and /health returns {"status": "ok"}
+    with TestClient(app) as client:
+        response = client.get("/health")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        assert client.get("/docs").status_code == 200
+        assert client.get("/redoc").status_code == 200
+
+    # 2. Production mode rejects default JWT secret placeholder
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            jwt_secret_key=DEFAULT_JWT_SECRET_KEY,
+            bootstrap_admin_password="strong-admin-password-value",
+        )
+
+    # 3. Production mode rejects JWT secret under 32 characters
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            jwt_secret_key="too-short-secret",
+            bootstrap_admin_password="strong-admin-password-value",
+        )
+
+    # 4. Production mode rejects missing BOOTSTRAP_ADMIN_PASSWORD
+    with pytest.raises(ValidationError, match="BOOTSTRAP_ADMIN_PASSWORD"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            jwt_secret_key="a" * 32,
+            bootstrap_admin_password=None,
+        )
+
+    # 5. Production mode boots when secrets are valid and disables /docs and /redoc
+    prod_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        jwt_secret_key="a" * 32,
+        bootstrap_admin_password="strong-admin-password-value",
+        cors_origins="https://app.xeroxy.example,https://admin.xeroxy.example",
+    )
+    prod_app = create_app(prod_settings)
+    with TestClient(prod_app) as prod_client:
+        health_response = prod_client.get(
+            "/health",
+            headers={"Origin": "https://app.xeroxy.example"},
+        )
+        assert health_response.status_code == 200
+        assert health_response.json() == {"status": "ok"}
+        assert (
+            health_response.headers.get("access-control-allow-origin")
+            == "https://app.xeroxy.example"
+        )
+        assert prod_client.get("/docs").status_code == 404
+        assert prod_client.get("/redoc").status_code == 404

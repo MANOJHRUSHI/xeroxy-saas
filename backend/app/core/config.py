@@ -1,0 +1,125 @@
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated, Any
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+DEFAULT_JWT_SECRET_KEY = "dev-only-insecure-jwt-secret-key-change-me"
+MIN_PRODUCTION_JWT_SECRET_LENGTH = 32
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    app_name: str = "Xeroxy SaaS API"
+    app_env: str = "development"
+    database_url: str = "sqlite:///./xeroxy.db"
+    frontend_base_url: str = "http://localhost:5173"
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["http://localhost:3000", "http://localhost:5173"]
+    )
+    jwt_secret_key: str = DEFAULT_JWT_SECRET_KEY
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 30
+    refresh_token_expire_days: int = 7
+    email_verify_token_expire_hours: int = 24
+    password_reset_token_expire_minutes: int = 30
+    bootstrap_admin_password: str | None = None
+
+    storage_dir: str = "./storage"
+    rate_limit_enabled: bool = True
+
+    # Email service settings (SMTP or HTTP API)
+    email_from: str = "no-reply@xeroxy.local"
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_use_tls: bool = True
+    email_api_url: str | None = None
+    email_api_key: str | None = None
+
+    @field_validator("app_env", mode="before")
+    @classmethod
+    def normalize_app_env(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "development"
+        return value.strip().lower()
+
+    @field_validator("frontend_base_url", mode="before")
+    @classmethod
+    def strip_trailing_slash(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            return "http://localhost:5173"
+        return value.strip().rstrip("/")
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: Any) -> list[str]:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError("CORS_ORIGINS JSON value must be a list of strings.")
+                return [str(item).strip() for item in parsed if str(item).strip()]
+            return [origin.strip() for origin in raw.split(",") if origin.strip()]
+        if isinstance(value, (list, tuple)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("CORS_ORIGINS must be a list or comma-separated string.")
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+    @property
+    def storage_root(self) -> Path:
+        raw = Path(self.storage_dir)
+        if raw.is_absolute():
+            return raw.resolve()
+        backend_dir = Path(__file__).resolve().parents[2]
+        return (backend_dir / raw).resolve()
+
+    @property
+    def qr_dir(self) -> Path:
+        return self.storage_root / "qr_codes"
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> "Settings":
+        if not self.is_production:
+            return self
+
+        if (
+            not self.jwt_secret_key
+            or self.jwt_secret_key == DEFAULT_JWT_SECRET_KEY
+            or len(self.jwt_secret_key) < MIN_PRODUCTION_JWT_SECRET_LENGTH
+        ):
+            raise ValueError(
+                "Refusing to start in production: JWT_SECRET_KEY must not be the "
+                "default placeholder and must be at least 32 characters long."
+            )
+
+        if not self.bootstrap_admin_password or not self.bootstrap_admin_password.strip():
+            raise ValueError(
+                "Refusing to start in production: BOOTSTRAP_ADMIN_PASSWORD must be "
+                "explicitly configured via environment variable (no default exists)."
+            )
+
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()
