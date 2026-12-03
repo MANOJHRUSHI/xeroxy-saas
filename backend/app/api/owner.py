@@ -15,6 +15,14 @@ from app.models.user import User
 from app.schemas.agent import DeviceCreateRequest, DeviceCreateResponse, DeviceListItemResponse
 from app.schemas.jobs import JobStatusUpdateRequest, PrintJobResponse
 from app.schemas.payments import JobQuoteRequest, OwnerPaymentResponse, RefundResponse
+from app.schemas.subscriptions import (
+    SubscriptionCheckoutRequest,
+    SubscriptionCheckoutResponse,
+    SubscriptionConfirmResponse,
+    SubscriptionDemoConfirmRequest,
+    SubscriptionDetailResponse,
+    SubscriptionVerifyRequest,
+)
 from app.schemas.owner import (
     PricingResponse,
     PricingUpdateRequest,
@@ -23,7 +31,6 @@ from app.schemas.owner import (
     ShopUpdateRequest,
     StaffCreateRequest,
     StaffResponse,
-    SubscriptionResponse,
 )
 from app.services.agent_service import create_shop_device, list_shop_devices, revoke_shop_device
 from app.services.audit_service import record_audit
@@ -38,6 +45,13 @@ from app.services.job_service import (
 )
 from app.services.payment_service import list_shop_payments, mark_cash_refund_returned, mark_job_cash_paid
 from app.services.qr_service import build_shop_customer_url
+from app.services.subscription_service import (
+    cancel_subscription,
+    checkout_subscription,
+    confirm_demo_subscription_payment,
+    get_owner_subscription_detail,
+    verify_subscription_payment,
+)
 
 router = APIRouter(prefix="/owner", tags=["Shop Owner & Staff"])
 
@@ -144,15 +158,78 @@ def get_shop_qr(
     return qr
 
 
-@router.get("/subscription", response_model=SubscriptionResponse)
+@router.get("/subscription", response_model=SubscriptionDetailResponse)
 def get_shop_subscription(
     shop: Shop = Depends(get_current_shop),
     db: Session = Depends(get_db),
-) -> Subscription:
-    sub = db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
-    if not sub:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found.")
-    return sub
+) -> SubscriptionDetailResponse:
+    return get_owner_subscription_detail(db, shop)
+
+
+@router.post("/subscription/checkout", response_model=SubscriptionCheckoutResponse)
+def post_subscription_checkout(
+    request: Request,
+    payload: SubscriptionCheckoutRequest,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_current_shop),
+    db: Session = Depends(get_db),
+) -> SubscriptionCheckoutResponse:
+    return checkout_subscription(
+        db,
+        owner=current_user,
+        shop=shop,
+        plan_code=payload.plan_code,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/subscription/demo-confirm", response_model=SubscriptionConfirmResponse)
+def post_subscription_demo_confirm(
+    request: Request,
+    payload: SubscriptionDemoConfirmRequest,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_current_shop),
+    db: Session = Depends(get_db),
+) -> SubscriptionConfirmResponse:
+    return confirm_demo_subscription_payment(
+        db,
+        owner=current_user,
+        shop=shop,
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/subscription/verify", response_model=SubscriptionConfirmResponse)
+def post_subscription_verify(
+    request: Request,
+    payload: SubscriptionVerifyRequest,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_current_shop),
+    db: Session = Depends(get_db),
+) -> SubscriptionConfirmResponse:
+    return verify_subscription_payment(
+        db,
+        owner=current_user,
+        shop=shop,
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/subscription/cancel", response_model=SubscriptionDetailResponse)
+def post_subscription_cancel(
+    request: Request,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_current_shop),
+    db: Session = Depends(get_db),
+) -> SubscriptionDetailResponse:
+    return cancel_subscription(
+        db,
+        owner=current_user,
+        shop=shop,
+        ip_address=get_client_ip(request),
+    )
 
 
 @router.get("/staff", response_model=list[StaffResponse])

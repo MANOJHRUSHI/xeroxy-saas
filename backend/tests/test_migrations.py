@@ -47,6 +47,7 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "refunds",
             "audit_logs",
             "subscriptions",
+            "subscription_payments",
             "plans",
             "subscription_events",
             "email_log",
@@ -65,6 +66,7 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "refunds",
             "audit_logs",
             "subscriptions",
+            "subscription_payments",
         }
         for table_name in tenant_tables:
             column_names = {col["name"] for col in inspector.get_columns(table_name)}
@@ -72,12 +74,16 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
 
         assert {col["name"] for col in inspector.get_columns("plans")} == {
             "id",
+            "code",
             "name",
             "price_inr",
+            "price_paise",
             "period",
+            "billing_period_days",
             "max_devices",
             "max_staff",
             "max_orders_per_month",
+            "max_jobs_per_month",
             "features_json",
             "is_active",
         }
@@ -98,19 +104,21 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
         }
 
         with Session(engine) as session:
-            plans = {
-                plan.name: plan
-                for plan in session.scalars(select(Plan)).all()
+            active_plans = {
+                plan.code: plan
+                for plan in session.scalars(select(Plan).where(Plan.is_active.is_(True))).all()
             }
 
-        assert set(plans.keys()) == {"FREE_TRIAL", "STARTER", "MONTHLY", "YEARLY"}
-        assert plans["FREE_TRIAL"].period == PlanPeriod.TRIAL
-        assert plans["FREE_TRIAL"].features_json["trial_days"] == 3
-        assert plans["STARTER"].period == PlanPeriod.MONTHLY
-        assert plans["MONTHLY"].period == PlanPeriod.MONTHLY
-        assert plans["MONTHLY"].max_orders_per_month is None
-        assert plans["YEARLY"].period == PlanPeriod.YEARLY
-        assert plans["YEARLY"].max_orders_per_month is None
+        assert set(active_plans.keys()) == {"BASIC", "STANDARD", "PRO"}
+        assert active_plans["BASIC"].price_paise == 29900
+        assert active_plans["BASIC"].max_devices == 1
+        assert active_plans["BASIC"].max_jobs_per_month == 300
+        assert active_plans["STANDARD"].price_paise == 59900
+        assert active_plans["STANDARD"].max_devices == 2
+        assert active_plans["STANDARD"].max_jobs_per_month == 1500
+        assert active_plans["PRO"].price_paise == 99900
+        assert active_plans["PRO"].max_devices == 5
+        assert active_plans["PRO"].max_jobs_per_month is None
 
         assert {r.value for r in UserRole} == {"CUSTOMER", "SHOP_OWNER", "STAFF", "SUPER_ADMIN"}
         assert {s.value for s in SubscriptionStatus} == {
@@ -118,6 +126,7 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "ACTIVE",
             "GRACE",
             "PAST_DUE",
+            "EXPIRED",
             "SUSPENDED",
             "CANCELLED",
         }

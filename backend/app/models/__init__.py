@@ -1,5 +1,5 @@
 from app.models.audit import AuditLog
-from app.models.billing import EmailLog, Plan, SubscriptionEvent
+from app.models.billing import EmailLog, Plan, SubscriptionEvent, SubscriptionPayment
 from app.models.device import Device
 from app.models.job import Order, PrintJob, PrintJobItem, PrintJobLog
 from app.models.payment import Payment, PaymentEvent, Refund
@@ -25,5 +25,6 @@ __all__ = [
     "ShopStaff",
     "Subscription",
     "SubscriptionEvent",
+    "SubscriptionPayment",
     "User",
 ]

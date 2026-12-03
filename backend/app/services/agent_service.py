@@ -32,6 +32,7 @@ from app.schemas.agent import (
     DeviceListItemResponse,
 )
 from app.services.audit_service import record_audit
+from app.services.subscription_service import enforce_device_limit
 from app.services.upload_service import TYPE_MEDIA_TYPE
 
 
@@ -76,6 +77,7 @@ def create_shop_device(
     name: str,
     ip_address: Optional[str] = None,
 ) -> DeviceCreateResponse:
+    enforce_device_limit(db, shop.id)
     settings = get_settings()
     now = datetime.now(timezone.utc)
     pairing_code = secrets.token_urlsafe(12)
@@ -194,6 +196,7 @@ def pair_agent_device(
     if not shop:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Associated shop not found.")
     ensure_shop_active(db, shop)
+    enforce_device_limit(db, shop.id)
 
     raw_token = f"xry_dev_{secrets.token_urlsafe(32)}"
     device.token_hash = hash_token(raw_token)

@@ -24,6 +24,7 @@ from app.models.user import User
 from app.schemas.jobs import PrintJobItemResponse, PrintJobResponse
 from app.services.audit_service import record_audit
 from app.services.payment_service import ensure_job_has_known_price_or_pages, refund_paid_job_on_reject
+from app.services.subscription_service import enforce_monthly_job_limit, evaluate_subscription_state
 from app.services.upload_service import (
     TYPE_MEDIA_TYPE,
     SavedUploadInfo,
@@ -46,21 +47,22 @@ def _q(val: Decimal) -> Decimal:
 
 
 def is_shop_active_and_subscribed(db: Session, shop: Shop) -> bool:
-    """Return True only if shop is active and its trial/subscription has not expired or been suspended."""
+    """Return True only if shop is active and its trial/subscription (or grace window) has not expired."""
     if not shop.is_active:
         return False
 
     sub = db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
     if not sub:
         return False
-    if sub.status in (SubscriptionStatus.SUSPENDED, SubscriptionStatus.CANCELLED):
+    eff_status, in_grace, _, _, _ = evaluate_subscription_state(db, sub, commit_if_changed=True)
+    if eff_status in (
+        SubscriptionStatus.SUSPENDED,
+        SubscriptionStatus.CANCELLED,
+        SubscriptionStatus.EXPIRED,
+    ):
         return False
-    if sub.ends_at is not None:
-        ends_at = sub.ends_at
-        if ends_at.tzinfo is None:
-            ends_at = ends_at.replace(tzinfo=timezone.utc)
-        if ends_at <= datetime.now(timezone.utc):
-            return False
+    if eff_status == SubscriptionStatus.PAST_DUE and not in_grace:
+        return False
     return True
 
 
@@ -124,6 +126,7 @@ def check_customer_can_create_job(
 ) -> tuple[Shop, ShopPricing]:
     """Run pre-upload checks: shop existence/active/trial, options, then pending job limit."""
     shop, pricing = resolve_public_shop(db, shop_code)
+    enforce_monthly_job_limit(db, shop.id)
     validate_shop_capabilities_and_copies(
         shop=shop,
         color_mode=color_mode,

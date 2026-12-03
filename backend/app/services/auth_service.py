@@ -234,10 +234,11 @@ def register_shop_owner(
     pricing = ShopPricing(shop_id=shop.id)
     subscription = Subscription(
         shop_id=shop.id,
+        plan_code="FREE_TRIAL",
         plan_name="FREE_TRIAL",
         status=SubscriptionStatus.TRIAL,
         starts_at=now,
-        ends_at=now + timedelta(days=TRIAL_DURATION_DAYS),
+        ends_at=now + timedelta(days=get_settings().trial_duration_days),
     )
     target_url, qr_path = generate_shop_qr_png(shop_code)
     qr_record = QRCode(

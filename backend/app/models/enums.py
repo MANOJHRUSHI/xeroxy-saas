@@ -81,8 +81,15 @@ class SubscriptionStatus(str, enum.Enum):
     ACTIVE = "ACTIVE"
     GRACE = "GRACE"
     PAST_DUE = "PAST_DUE"
+    EXPIRED = "EXPIRED"
     SUSPENDED = "SUSPENDED"
     CANCELLED = "CANCELLED"
+
+
+class SubscriptionPaymentStatus(str, enum.Enum):
+    CREATED = "CREATED"
+    PAID = "PAID"
+    FAILED = "FAILED"
 
 
 class PlanPeriod(str, enum.Enum):

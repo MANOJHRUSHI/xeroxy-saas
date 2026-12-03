@@ -14,6 +14,7 @@ from app.models.device import Device
 from app.models.enums import SubscriptionStatus, UserRole
 from app.models.shop import Shop, ShopStaff, Subscription
 from app.models.user import RevokedToken, User
+from app.services.subscription_service import evaluate_subscription_state
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -107,7 +108,7 @@ def get_current_shop(
 
 
 def ensure_shop_active(db: Session, shop: Shop) -> Shop:
-    """Enforce that a shop is active and its subscription/trial has not expired."""
+    """Enforce that a shop is active and its subscription/trial (including grace) has not expired."""
     if not shop.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -121,21 +122,21 @@ def ensure_shop_active(db: Session, shop: Shop) -> Shop:
             detail="Shop subscription not found.",
         )
 
-    if subscription.status in (SubscriptionStatus.SUSPENDED, SubscriptionStatus.CANCELLED):
+    eff_status, in_grace, _, _, _ = evaluate_subscription_state(db, subscription, commit_if_changed=True)
+
+    if eff_status in (SubscriptionStatus.SUSPENDED, SubscriptionStatus.CANCELLED):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Shop subscription is {subscription.status.value.lower()}. Please renew your plan.",
+            detail=f"Shop subscription is {eff_status.value.lower()}. Please renew your plan.",
         )
 
-    if subscription.ends_at is not None:
-        ends_at = subscription.ends_at
-        if ends_at.tzinfo is None:
-            ends_at = ends_at.replace(tzinfo=timezone.utc)
-        if ends_at <= datetime.now(timezone.utc):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Your shop subscription or trial has expired. Please renew your plan.",
-            )
+    if eff_status == SubscriptionStatus.EXPIRED or (
+        eff_status == SubscriptionStatus.PAST_DUE and not in_grace
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your shop subscription or trial has expired. Please renew your plan.",
+        )
 
     return shop
 

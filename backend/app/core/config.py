@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     pairing_code_expire_minutes: int = Field(default=10, ge=1)
     max_print_retries: int = Field(default=3, ge=1)
     claim_timeout_minutes: int = Field(default=10, ge=1)
+    grace_days: int = Field(default=3, ge=0)
+    trial_duration_days: int = Field(default=3, ge=1)
+    trial_max_devices: int = Field(default=5, ge=1)
+    trial_max_jobs_per_month: int | None = Field(default=None, ge=1)
 
     # Email service settings (SMTP or HTTP API)
     email_from: str = "no-reply@xeroxy.local"

@@ -104,6 +104,12 @@ class Subscription(Base, TimestampMixin):
     shop_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("shops.id", ondelete="CASCADE"), unique=True, nullable=False
     )
+    plan_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("plans.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    plan_code: Mapped[str] = mapped_column(
+        String(32), default="FREE_TRIAL", server_default="FREE_TRIAL", nullable=False
+    )
     plan_name: Mapped[str] = mapped_column(String(64), default="FREE_TRIAL", nullable=False)
     status: Mapped[SubscriptionStatus] = mapped_column(
         Enum(SubscriptionStatus, native_enum=False, length=32),
@@ -114,6 +120,9 @@ class Subscription(Base, TimestampMixin):
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     ends_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_at_period_end: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
 
     shop = relationship("Shop", back_populates="subscription")
     events = relationship("SubscriptionEvent", back_populates="subscription", cascade="all, delete-orphan")

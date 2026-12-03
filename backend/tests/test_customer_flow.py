@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.models.enums import JobStatus
+from app.models.enums import JobStatus, SubscriptionStatus
 from app.models.job import PrintJob, PrintJobItem
 from app.models.shop import Shop, Subscription
 
@@ -829,6 +829,7 @@ def test_upload_order_leaves_no_orphan_file_and_enforces_limits(
     # Restore trial
     with db_session_factory() as db:
         sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        sub.status = SubscriptionStatus.TRIAL
         sub.ends_at = datetime.now(timezone.utc) + timedelta(days=3)
         db.commit()
 
