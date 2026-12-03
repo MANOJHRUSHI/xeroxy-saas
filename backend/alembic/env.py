@@ -13,6 +13,8 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 database_url = config.attributes.get("database_url") or Settings().database_url
+if database_url.startswith("postgres://"):
+    database_url = "postgresql://" + database_url[len("postgres://") :]
 config.set_main_option("sqlalchemy.url", database_url)
 
 target_metadata = Base.metadata

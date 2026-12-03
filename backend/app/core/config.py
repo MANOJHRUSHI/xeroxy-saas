@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DEFAULT_JWT_SECRET_KEY = "dev-only-insecure-jwt-secret-key-change-me"
@@ -19,6 +19,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        populate_by_name=True,
     )
 
     app_name: str = "Xeroxy SaaS API"
@@ -28,7 +29,10 @@ class Settings(BaseSettings):
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:3000", "http://localhost:5173"]
     )
-    jwt_secret_key: str = DEFAULT_JWT_SECRET_KEY
+    jwt_secret_key: str = Field(
+        default=DEFAULT_JWT_SECRET_KEY,
+        validation_alias=AliasChoices("SECRET_KEY", "JWT_SECRET_KEY"),
+    )
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
@@ -46,7 +50,10 @@ class Settings(BaseSettings):
     max_pages_per_job: int = Field(default=500, ge=1)
     rate_limit_enabled: bool = True
     trusted_proxy_count: int = Field(default=0, ge=0)
-    payments_provider: str = "demo"
+    payments_provider: str = Field(
+        default="demo",
+        validation_alias=AliasChoices("PAYMENT_PROVIDER", "PAYMENTS_PROVIDER"),
+    )
     allow_demo_payments: bool = False
     pairing_code_expire_minutes: int = Field(default=10, ge=1)
     max_print_retries: int = Field(default=3, ge=1)
@@ -66,6 +73,16 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     email_api_url: str | None = None
     email_api_key: str | None = None
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def normalize_database_url(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "sqlite:///./xeroxy.db"
+        cleaned = value.strip()
+        if cleaned.startswith("postgres://"):
+            return "postgresql://" + cleaned[len("postgres://") :]
+        return cleaned
 
     @field_validator("app_env", mode="before")
     @classmethod
@@ -155,7 +172,7 @@ class Settings(BaseSettings):
             or len(self.jwt_secret_key) < MIN_PRODUCTION_JWT_SECRET_LENGTH
         ):
             raise ValueError(
-                "Refusing to start in production: JWT_SECRET_KEY must not be the "
+                "Refusing to start in production: SECRET_KEY / JWT_SECRET_KEY must not be the "
                 "default placeholder and must be at least 32 characters long."
             )
 

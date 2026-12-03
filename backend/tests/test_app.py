@@ -65,3 +65,22 @@ def test_app_boots_health_and_production_secret_check() -> None:
         )
         assert prod_client.get("/docs").status_code == 404
         assert prod_client.get("/redoc").status_code == 404
+
+
+def test_env_aliases_and_postgres_url_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@db.example.com:5432/xeroxy")
+    monkeypatch.setenv("SECRET_KEY", "x" * 32)
+    monkeypatch.setenv("PAYMENT_PROVIDER", "razorpay")
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "StrongAdminPass123!")
+
+    env_settings = Settings(_env_file=None)
+    assert env_settings.database_url == "postgresql://user:pass@db.example.com:5432/xeroxy"
+    assert env_settings.jwt_secret_key == "x" * 32
+    assert env_settings.payments_provider == "razorpay"
+
+    # Missing SECRET_KEY in production must fail cleanly
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    with pytest.raises(ValidationError, match="SECRET_KEY"):
+        Settings(_env_file=None)

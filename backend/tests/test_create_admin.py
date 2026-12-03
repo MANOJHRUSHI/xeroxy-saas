@@ -25,7 +25,7 @@ def test_create_admin_cli_and_idempotency(
     env.update(
         {
             "DATABASE_URL": db_url,
-            "ADMIN_EMAIL": "superadmin@xeroxy.test",
+            "ADMIN_EMAIL": "superadmin@xeroxy.com",
             "BOOTSTRAP_ADMIN_PASSWORD": "InitialAdminPassword123!",
             "APP_ENV": "development",
         }
@@ -61,7 +61,7 @@ def test_create_admin_cli_and_idempotency(
             ).all()
             assert len(admins) == 1
             admin = admins[0]
-            assert admin.email == "superadmin@xeroxy.test"
+            assert admin.email == "superadmin@xeroxy.com"
             assert admin.is_active is True
             assert admin.email_verified is True
             assert verify_password("InitialAdminPassword123!", admin.password_hash)
@@ -77,4 +77,18 @@ def test_create_admin_requires_email_and_password(
         with pytest.raises(ValueError, match="ADMIN_EMAIL"):
             bootstrap_admin(db, email=None, password="SomePassword123!")
         with pytest.raises(ValueError, match="BOOTSTRAP_ADMIN_PASSWORD"):
-            bootstrap_admin(db, email="admin@xeroxy.test", password=None)
+            bootstrap_admin(db, email="admin@xeroxy.com", password=None)
+
+
+def test_create_admin_rejects_local_or_test_and_invalid_email_domains(
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    with db_session_factory() as db:
+        for bad_email in (
+            "admin@xeroxy.local",
+            "admin@xeroxy.test",
+            "admin@localhost",
+            "not-an-email",
+        ):
+            with pytest.raises(ValueError, match="ADMIN_EMAIL"):
+                bootstrap_admin(db, email=bad_email, password="StrongAdminPassword123!")

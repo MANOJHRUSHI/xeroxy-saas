@@ -1,6 +1,7 @@
 import sys
 from typing import Optional
 
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -10,6 +11,27 @@ from app.db.session import create_db_engine
 from app.models.enums import UserRole
 from app.models.user import User
 from app.services.audit_service import record_audit
+
+_EMAIL_ADAPTER = TypeAdapter(EmailStr)
+_DISALLOWED_ADMIN_TLDS = (".local", ".test", ".localhost", ".invalid")
+
+
+def validate_admin_email(email: str) -> str:
+    """Validate admin email matches login EmailStr rules and uses a real domain (no .local/.test)."""
+    cleaned = email.strip().lower()
+    try:
+        validated = str(_EMAIL_ADAPTER.validate_python(cleaned)).lower()
+    except ValidationError as exc:
+        raise ValueError(
+            "ADMIN_EMAIL must be a valid email address accepted by login."
+        ) from exc
+
+    domain = validated.rsplit("@", 1)[-1]
+    if "." not in domain or any(domain.endswith(tld) or domain == tld.lstrip(".") for tld in _DISALLOWED_ADMIN_TLDS):
+        raise ValueError(
+            "ADMIN_EMAIL must use a real-looking domain (domains ending in .local or .test are not allowed)."
+        )
+    return validated
 
 
 def bootstrap_admin(
@@ -24,7 +46,7 @@ def bootstrap_admin(
     if not password or not password.strip():
         raise ValueError("BOOTSTRAP_ADMIN_PASSWORD must be set via environment variable.")
 
-    normalized_email = email.strip().lower()
+    normalized_email = validate_admin_email(email)
 
     existing_admin = db.scalar(select(User).where(User.role == UserRole.SUPER_ADMIN))
     if existing_admin is not None:

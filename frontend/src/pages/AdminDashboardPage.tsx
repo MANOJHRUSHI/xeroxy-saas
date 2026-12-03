@@ -28,6 +28,7 @@ const STATUS_FILTER_OPTIONS: Array<'ALL' | SubscriptionStatus> = [
   'ALL',
   'TRIAL',
   'ACTIVE',
+  'GRACE',
   'PAST_DUE',
   'EXPIRED',
   'SUSPENDED',
@@ -107,8 +108,17 @@ export function AdminDashboardPage() {
     queryFn: plansApi.listPlans,
   })
 
+  const graceShopIds = new Set(
+    (subscriptions || []).filter((sub) => sub.in_grace).map((sub) => sub.shop_id),
+  )
+
   const filteredShops = (shops || []).filter((shop) => {
-    const matchesStatus = statusFilter === 'ALL' || shop.subscription_status === statusFilter
+    const matchesStatus =
+      statusFilter === 'ALL'
+        ? true
+        : statusFilter === 'GRACE'
+          ? shop.subscription_status === 'GRACE' || graceShopIds.has(shop.id)
+          : shop.subscription_status === statusFilter
     const q = searchTerm.trim().toLowerCase()
     const matchesSearch =
       !q ||
@@ -195,6 +205,23 @@ export function AdminDashboardPage() {
       showToast(err instanceof ApiError ? err.message : 'Unable to update plan.', 'error')
     },
   })
+
+  const extendPending = extendMutation.isPending
+
+  useEffect(() => {
+    if (!extendTarget) {
+      return
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !extendPending) {
+        setExtendTarget(null)
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [extendTarget, extendPending])
 
   function handleExtendSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

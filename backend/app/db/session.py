@@ -8,13 +8,18 @@ from app.core.config import get_settings
 
 def create_db_engine(database_url: str) -> Engine:
     """Create a synchronous SQLAlchemy 2 engine for the configured database URL."""
+    normalized_url = (
+        "postgresql://" + database_url[len("postgres://") :]
+        if database_url.startswith("postgres://")
+        else database_url
+    )
     connect_args = (
         {"check_same_thread": False}
-        if database_url.startswith("sqlite")
+        if normalized_url.startswith("sqlite")
         else {}
     )
     return create_engine(
-        database_url,
+        normalized_url,
         connect_args=connect_args,
         pool_pre_ping=True,
     )

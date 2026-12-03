@@ -174,7 +174,7 @@ describe('Admin area, Landing page, ErrorBoundary, and session expiry', () => {
         ends_at: '2026-12-30T00:00:00Z',
         cancel_at_period_end: false,
         days_left: 27,
-        in_grace: false,
+        in_grace: true,
         needs_refund: false,
       },
       {
@@ -255,8 +255,20 @@ describe('Admin area, Landing page, ErrorBoundary, and session expiry', () => {
     renderWithRouter(['/admin'])
     expect(await screen.findByRole('heading', { name: 'Platform Admin Portal' })).toBeInTheDocument()
 
-    // Extend requires reason
+    // Extend closes on Escape, and requires reason on submit
     await user.click(await screen.findByRole('button', { name: /extend subscription/i }))
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+
+    // GRACE filter keeps grace shops visible
+    await user.selectOptions(screen.getByLabelText(/^status$/i), 'GRACE')
+    expect(screen.getByRole('button', { name: /alpha prints/i })).toBeInTheDocument()
+    await user.selectOptions(screen.getByLabelText(/^status$/i), 'ALL')
+
+    await user.click(screen.getByRole('button', { name: /extend subscription/i }))
     const extendDialog = await screen.findByRole('dialog')
     await user.click(within(extendDialog).getByRole('button', { name: /confirm extension/i }))
     expect(within(extendDialog).getByText(/at least 3 characters/i)).toBeInTheDocument()

@@ -55,3 +55,13 @@ The backend defaults `CORS_ORIGINS` to `["http://localhost:3000", "http://localh
   ```bash
   npm run build
   ```
+
+## Deploy (Vercel)
+
+- Root directory: `frontend`
+- Build command: `npm run build`
+- Output directory: `dist`
+- SPA rewrite: configured in `vercel.json` (`/(.*)` -> `/index.html`)
+- Environment variables:
+  - `VITE_API_URL`: deployed backend URL (e.g. `https://your-api.onrender.com`)
+  - `VITE_MAX_UPLOAD_MB`: max upload MB matching backend `MAX_UPLOAD_MB` (default `20`)
