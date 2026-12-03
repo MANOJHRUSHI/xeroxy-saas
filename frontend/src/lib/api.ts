@@ -1,0 +1,302 @@
+import type {
+  CustomerRegisterRequest,
+  ForgotPasswordRequest,
+  LoginRequest,
+  MessageResponse,
+  ResendVerificationRequest,
+  ResetPasswordRequest,
+  ShopRegisterRequest,
+  ShopRegistrationResponse,
+  TokenResponse,
+  UserResponse,
+  VerifyEmailRequest,
+} from '../types/auth'
+
+const DEFAULT_API_URL = 'http://localhost:8000'
+const REFRESH_TOKEN_STORAGE_KEY = 'xeroxy_refresh_token'
+
+export const API_BASE_URL = (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, '')
+
+/**
+ * Security storage choice:
+ * - Access token is kept strictly in module memory so XSS scripts cannot read it from
+ *   localStorage or sessionStorage.
+ * - Refresh token is kept in memory + sessionStorage (not localStorage) so a page
+ *   reload in the same tab restores the session seamlessly, while closing the tab/browser
+ *   clears it and tokens are never shared across tabs or persisted long-term on disk.
+ * - Tokens are never written to console logs or error messages.
+ */
+let inMemoryAccessToken: string | null = null
+let inMemoryRefreshToken: string | null = readSessionRefreshToken()
+let unauthorizedHandler: (() => void) | null = null
+let refreshInFlight: Promise<boolean> | null = null
+
+function readSessionRefreshToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function setTokens(accessToken: string, refreshToken: string): void {
+  inMemoryAccessToken = accessToken
+  inMemoryRefreshToken = refreshToken
+  try {
+    window.sessionStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken)
+  } catch {
+    // Ignore storage errors in restricted environments; in-memory refresh remains available.
+  }
+}
+
+export function clearTokens(): void {
+  inMemoryAccessToken = null
+  inMemoryRefreshToken = null
+  try {
+    window.sessionStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY)
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function getAccessToken(): string | null {
+  return inMemoryAccessToken
+}
+
+export function getRefreshToken(): string | null {
+  if (!inMemoryRefreshToken) {
+    inMemoryRefreshToken = readSessionRefreshToken()
+  }
+  return inMemoryRefreshToken
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
+export class ApiError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+interface ValidationDetailItem {
+  loc?: Array<string | number>
+  msg?: string
+}
+
+function formatFieldName(loc?: Array<string | number>): string {
+  if (!loc || loc.length === 0) {
+    return ''
+  }
+  const last = String(loc[loc.length - 1])
+  if (last === 'body') {
+    return ''
+  }
+  return last.replace(/_/g, ' ')
+}
+
+function extractPlainErrorMessage(payload: unknown, status: number): string {
+  if (payload && typeof payload === 'object') {
+    const record = payload as { detail?: unknown; message?: unknown }
+    if (typeof record.detail === 'string' && record.detail.trim()) {
+      return record.detail.trim()
+    }
+    if (Array.isArray(record.detail) && record.detail.length > 0) {
+      const first = record.detail[0] as ValidationDetailItem
+      const rawMsg = (first?.msg || 'Please check your input and try again.').replace(
+        /^Value error,\s*/i,
+        '',
+      )
+      const field = formatFieldName(first?.loc)
+      return field ? `${field.charAt(0).toUpperCase() + field.slice(1)}: ${rawMsg}` : rawMsg
+    }
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message.trim()
+    }
+  }
+
+  if (status === 401) return 'Invalid credentials or expired session. Please log in again.'
+  if (status === 403) return 'You do not have permission to perform this action.'
+  if (status === 404) return 'The requested resource was not found.'
+  if (status === 429) return 'Too many requests. Please wait a moment and try again.'
+  if (status >= 500) return 'Something went wrong on the server. Please try again shortly.'
+  return 'Request failed. Please verify your information and try again.'
+}
+
+async function parseResponseBody(response: Response): Promise<unknown> {
+  const contentType = response.headers.get('content-type') || ''
+  if (contentType.includes('application/json')) {
+    try {
+      return await response.json()
+    } catch {
+      return null
+    }
+  }
+  const text = await response.text()
+  return text ? { message: text } : null
+}
+
+async function refreshSession(): Promise<boolean> {
+  if (refreshInFlight) {
+    return refreshInFlight
+  }
+
+  const refreshToken = getRefreshToken()
+  if (!refreshToken) {
+    return false
+  }
+
+  refreshInFlight = (async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      })
+
+      if (!response.ok) {
+        return false
+      }
+
+      const data = (await response.json()) as TokenResponse
+      if (!data.access_token || !data.refresh_token) {
+        return false
+      }
+      setTokens(data.access_token, data.refresh_token)
+      return true
+    } catch {
+      return false
+    } finally {
+      refreshInFlight = null
+    }
+  })()
+
+  return refreshInFlight
+}
+
+export interface ApiRequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  body?: unknown
+  auth?: boolean
+  headers?: Record<string, string>
+  _retried?: boolean
+}
+
+export async function apiFetch<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  const { method = 'GET', body, auth = true, headers = {}, _retried = false } = options
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`
+
+  const requestHeaders: Record<string, string> = { ...headers }
+  if (body !== undefined && !requestHeaders['Content-Type']) {
+    requestHeaders['Content-Type'] = 'application/json'
+  }
+  if (auth && inMemoryAccessToken) {
+    requestHeaders['Authorization'] = `Bearer ${inMemoryAccessToken}`
+  }
+
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE_URL}${normalizedPath}`, {
+      method,
+      headers: requestHeaders,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+  } catch {
+    throw new ApiError('Unable to reach the server. Please check your connection and try again.', 0)
+  }
+
+  if (response.status === 401 && auth && !_retried) {
+    const refreshed = await refreshSession()
+    if (refreshed) {
+      return apiFetch<T>(normalizedPath, { ...options, _retried: true })
+    }
+    clearTokens()
+    unauthorizedHandler?.()
+    throw new ApiError('Your session has expired. Please log in again.', 401)
+  }
+
+  const parsed = await parseResponseBody(response)
+  if (!response.ok) {
+    throw new ApiError(extractPlainErrorMessage(parsed, response.status), response.status)
+  }
+
+  return parsed as T
+}
+
+export const authApi = {
+  login(payload: LoginRequest): Promise<TokenResponse> {
+    return apiFetch<TokenResponse>('/auth/login', {
+      method: 'POST',
+      body: payload,
+      auth: false,
+    })
+  },
+
+  registerCustomer(payload: CustomerRegisterRequest): Promise<TokenResponse> {
+    return apiFetch<TokenResponse>('/auth/register', {
+      method: 'POST',
+      body: payload,
+      auth: false,
+    })
+  },
+
+  registerShopOwner(payload: ShopRegisterRequest): Promise<ShopRegistrationResponse> {
+    return apiFetch<ShopRegistrationResponse>('/auth/register-shop', {
+      method: 'POST',
+      body: payload,
+      auth: false,
+    })
+  },
+
+  me(): Promise<UserResponse> {
+    return apiFetch<UserResponse>('/auth/me', { method: 'GET', auth: true })
+  },
+
+  logout(refreshToken: string | null): Promise<MessageResponse> {
+    return apiFetch<MessageResponse>('/auth/logout', {
+      method: 'POST',
+      body: refreshToken ? { refresh_token: refreshToken } : {},
+      auth: true,
+      _retried: true,
+    })
+  },
+
+  forgotPassword(payload: ForgotPasswordRequest): Promise<MessageResponse> {
+    return apiFetch<MessageResponse>('/auth/forgot-password', {
+      method: 'POST',
+      body: payload,
+      auth: false,
+    })
+  },
+
+  resetPassword(payload: ResetPasswordRequest): Promise<MessageResponse> {
+    return apiFetch<MessageResponse>('/auth/reset-password', {
+      method: 'POST',
+      body: payload,
+      auth: false,
+    })
+  },
+
+  verifyEmail(payload: VerifyEmailRequest): Promise<MessageResponse> {
+    return apiFetch<MessageResponse>('/auth/verify-email', {
+      method: 'POST',
+      body: payload,
+      auth: false,
+    })
+  },
+
+  resendVerification(payload: ResendVerificationRequest): Promise<MessageResponse> {
+    return apiFetch<MessageResponse>('/auth/resend-verification', {
+      method: 'POST',
+      body: payload,
+      auth: false,
+    })
+  },
+}
