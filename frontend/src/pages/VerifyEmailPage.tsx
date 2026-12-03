@@ -14,9 +14,15 @@ import { validateEmail } from '../lib/validation'
 
 export function VerifyEmailPage() {
   const [searchParams] = useSearchParams()
-  const token = (searchParams.get('token') || '').trim()
+  const [token] = useState(() => (searchParams.get('token') || '').trim())
   const { user, isAuthenticated, refreshUser } = useAuth()
   const attemptedTokenRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (token && (window.location.search || searchParams.has('token'))) {
+      window.history.replaceState(null, '', window.location.pathname)
+    }
+  }, [token, searchParams])
 
   const [verifyStatus, setVerifyStatus] = useState<'idle' | 'loading' | 'success' | 'error'>(
     token ? 'loading' : 'error',

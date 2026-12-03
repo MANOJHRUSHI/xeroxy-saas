@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 
 import { PageLayout } from '../components/layout/PageLayout'
@@ -28,6 +28,12 @@ export function RegisterCustomerPage() {
   const { user, isAuthenticated, applyAuthSession } = useAuth()
   const { showToast } = useToast()
   const navigate = useNavigate()
+  const location = useLocation()
+  const locationState = location.state as { from?: string | { pathname?: string } } | null
+  const requestedReturnPath =
+    typeof locationState?.from === 'string'
+      ? locationState.from
+      : locationState?.from?.pathname
 
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
@@ -41,7 +47,13 @@ export function RegisterCustomerPage() {
     onSuccess: (data) => {
       const registeredUser = applyAuthSession(data)
       showToast('Account created. Check your email to verify your address.', 'success')
-      navigate(getRoleHomePath(registeredUser.role), { replace: true })
+      const returnToShop =
+        registeredUser.role === 'CUSTOMER' &&
+        requestedReturnPath &&
+        requestedReturnPath.startsWith('/shop/')
+          ? requestedReturnPath
+          : null
+      navigate(returnToShop || getRoleHomePath(registeredUser.role), { replace: true })
     },
     onError: (err) => {
       setServerError(
@@ -53,7 +65,13 @@ export function RegisterCustomerPage() {
   })
 
   if (isAuthenticated && user) {
-    return <Navigate to={getRoleHomePath(user.role)} replace />
+    const returnToShop =
+      user.role === 'CUSTOMER' &&
+      requestedReturnPath &&
+      requestedReturnPath.startsWith('/shop/')
+        ? requestedReturnPath
+        : null
+    return <Navigate to={returnToShop || getRoleHomePath(user.role)} replace />
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -91,7 +109,11 @@ export function RegisterCustomerPage() {
           <div className="space-y-2 text-center text-sm text-ink-muted">
             <p>
               Already have an account?{' '}
-              <Link to="/login" className="font-semibold text-primary hover:underline">
+              <Link
+                to="/login"
+                state={locationState}
+                className="font-semibold text-primary hover:underline"
+              >
                 Sign in
               </Link>
             </p>

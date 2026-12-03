@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 
@@ -18,8 +18,14 @@ interface FieldErrors {
 
 export function ResetPasswordPage() {
   const [searchParams] = useSearchParams()
-  const token = (searchParams.get('token') || '').trim()
+  const [token] = useState(() => (searchParams.get('token') || '').trim())
   const { showToast } = useToast()
+
+  useEffect(() => {
+    if (token && (window.location.search || searchParams.has('token'))) {
+      window.history.replaceState(null, '', window.location.pathname)
+    }
+  }, [token, searchParams])
 
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')

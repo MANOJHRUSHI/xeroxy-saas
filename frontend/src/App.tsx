@@ -5,9 +5,13 @@ import { ProtectedRoute } from './components/auth/ProtectedRoute'
 import { Spinner } from './components/ui/Spinner'
 import { ToastProvider } from './components/ui/Toast'
 import { AuthProvider, getRoleHomePath, useAuth } from './context/AuthContext'
+import { JobDetailPage } from './pages/JobDetailPage'
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage'
 import { LoginPage } from './pages/LoginPage'
+import { MyJobsPage } from './pages/MyJobsPage'
+import { NewPrintJobPage } from './pages/NewPrintJobPage'
 import { NotFoundPage } from './pages/NotFoundPage'
+import { PublicShopPage } from './pages/PublicShopPage'
 import { RegisterCustomerPage } from './pages/RegisterCustomerPage'
 import { RegisterShopOwnerPage } from './pages/RegisterShopOwnerPage'
 import { ResetPasswordPage } from './pages/ResetPasswordPage'
@@ -51,12 +55,38 @@ export function AppRoutes() {
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
       <Route path="/reset-password" element={<ResetPasswordPage />} />
       <Route path="/verify-email" element={<VerifyEmailPage />} />
+      <Route path="/shop/:shopCode" element={<PublicShopPage />} />
+
+      <Route
+        path="/shop/:shopCode/print"
+        element={
+          <ProtectedRoute allowedRoles={['CUSTOMER']}>
+            <NewPrintJobPage />
+          </ProtectedRoute>
+        }
+      />
 
       <Route
         path="/customer"
         element={
           <ProtectedRoute allowedRoles={['CUSTOMER']}>
-            <RoleDashboardPage area="customer" />
+            <MyJobsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/customer/jobs"
+        element={
+          <ProtectedRoute allowedRoles={['CUSTOMER']}>
+            <MyJobsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/customer/jobs/:jobId"
+        element={
+          <ProtectedRoute allowedRoles={['CUSTOMER']}>
+            <JobDetailPage />
           </ProtectedRoute>
         }
       />

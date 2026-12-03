@@ -38,6 +38,14 @@ export function PageLayout({ children, maxWidthClass = 'max-w-md' }: PageLayoutP
           <nav aria-label="Main navigation" className="flex flex-wrap items-center gap-2">
             {isAuthenticated && user ? (
               <>
+                {user.role === 'CUSTOMER' ? (
+                  <Link
+                    to="/customer"
+                    className="rounded-control px-3 py-2 text-sm font-medium text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
+                  >
+                    My jobs
+                  </Link>
+                ) : null}
                 <span className="hidden text-xs font-medium text-ink-muted sm:inline">
                   {user.full_name} ({user.role})
                 </span>

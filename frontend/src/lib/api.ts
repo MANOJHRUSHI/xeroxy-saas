@@ -11,6 +11,14 @@ import type {
   UserResponse,
   VerifyEmailRequest,
 } from '../types/auth'
+import type {
+  DemoPaymentConfirmRequest,
+  DemoPaymentFailRequest,
+  PayJobResponse,
+  PaymentVerifyRequest,
+  PrintJobResponse,
+  PublicShopResponse,
+} from '../types/customer'
 
 const DEFAULT_API_URL = 'http://localhost:8000'
 const REFRESH_TOKEN_STORAGE_KEY = 'xeroxy_refresh_token'
@@ -194,7 +202,8 @@ export async function apiFetch<T>(path: string, options: ApiRequestOptions = {})
   const normalizedPath = path.startsWith('/') ? path : `/${path}`
 
   const requestHeaders: Record<string, string> = { ...headers }
-  if (body !== undefined && !requestHeaders['Content-Type']) {
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
+  if (body !== undefined && !isFormData && !requestHeaders['Content-Type']) {
     requestHeaders['Content-Type'] = 'application/json'
   }
   if (auth && inMemoryAccessToken) {
@@ -206,7 +215,7 @@ export async function apiFetch<T>(path: string, options: ApiRequestOptions = {})
     response = await fetch(`${API_BASE_URL}${normalizedPath}`, {
       method,
       headers: requestHeaders,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: body === undefined ? undefined : isFormData ? (body as FormData) : JSON.stringify(body),
     })
   } catch {
     throw new ApiError('Unable to reach the server. Please check your connection and try again.', 0)
@@ -297,6 +306,77 @@ export const authApi = {
       method: 'POST',
       body: payload,
       auth: false,
+    })
+  },
+}
+
+export const shopApi = {
+  getPublicShop(shopCode: string): Promise<PublicShopResponse> {
+    return apiFetch<PublicShopResponse>(`/shops/${encodeURIComponent(shopCode.trim().toUpperCase())}`, {
+      method: 'GET',
+      auth: false,
+    })
+  },
+}
+
+export const customerApi = {
+  createJob(formData: FormData): Promise<PrintJobResponse> {
+    return apiFetch<PrintJobResponse>('/customer/jobs', {
+      method: 'POST',
+      body: formData,
+      auth: true,
+    })
+  },
+
+  listJobs(): Promise<PrintJobResponse[]> {
+    return apiFetch<PrintJobResponse[]>('/customer/jobs', {
+      method: 'GET',
+      auth: true,
+    })
+  },
+
+  getJob(jobId: string): Promise<PrintJobResponse> {
+    return apiFetch<PrintJobResponse>(`/customer/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'GET',
+      auth: true,
+    })
+  },
+
+  cancelJob(jobId: string): Promise<PrintJobResponse> {
+    return apiFetch<PrintJobResponse>(`/customer/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+      auth: true,
+    })
+  },
+
+  payJob(jobId: string): Promise<PayJobResponse> {
+    return apiFetch<PayJobResponse>(`/customer/jobs/${encodeURIComponent(jobId)}/pay`, {
+      method: 'POST',
+      auth: true,
+    })
+  },
+
+  demoConfirmPayment(payload: DemoPaymentConfirmRequest): Promise<PayJobResponse> {
+    return apiFetch<PayJobResponse>('/customer/payments/demo-confirm', {
+      method: 'POST',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  demoFailPayment(payload: DemoPaymentFailRequest): Promise<PayJobResponse> {
+    return apiFetch<PayJobResponse>('/customer/payments/demo-fail', {
+      method: 'POST',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  verifyPayment(payload: PaymentVerifyRequest): Promise<PayJobResponse> {
+    return apiFetch<PayJobResponse>('/customer/payments/verify', {
+      method: 'POST',
+      body: payload,
+      auth: true,
     })
   },
 }

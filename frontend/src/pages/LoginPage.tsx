@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 
 import { PageLayout } from '../components/layout/PageLayout'
@@ -21,6 +21,12 @@ export function LoginPage() {
   const { user, isAuthenticated, applyAuthSession } = useAuth()
   const { showToast } = useToast()
   const navigate = useNavigate()
+  const location = useLocation()
+  const locationState = location.state as { from?: string | { pathname?: string } } | null
+  const requestedReturnPath =
+    typeof locationState?.from === 'string'
+      ? locationState.from
+      : locationState?.from?.pathname
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -32,7 +38,13 @@ export function LoginPage() {
     onSuccess: (data) => {
       const signedInUser = applyAuthSession(data)
       showToast('Signed in successfully.', 'success')
-      navigate(getRoleHomePath(signedInUser.role), { replace: true })
+      const returnToShop =
+        signedInUser.role === 'CUSTOMER' &&
+        requestedReturnPath &&
+        requestedReturnPath.startsWith('/shop/')
+          ? requestedReturnPath
+          : null
+      navigate(returnToShop || getRoleHomePath(signedInUser.role), { replace: true })
     },
     onError: (err) => {
       const message =
@@ -44,7 +56,13 @@ export function LoginPage() {
   })
 
   if (isAuthenticated && user) {
-    return <Navigate to={getRoleHomePath(user.role)} replace />
+    const returnToShop =
+      user.role === 'CUSTOMER' &&
+      requestedReturnPath &&
+      requestedReturnPath.startsWith('/shop/')
+        ? requestedReturnPath
+        : null
+    return <Navigate to={returnToShop || getRoleHomePath(user.role)} replace />
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -71,7 +89,11 @@ export function LoginPage() {
           <div className="space-y-2 text-center text-sm text-ink-muted">
             <p>
               New customer?{' '}
-              <Link to="/register" className="font-semibold text-primary hover:underline">
+              <Link
+                to="/register"
+                state={locationState}
+                className="font-semibold text-primary hover:underline"
+              >
                 Create a customer account
               </Link>
             </p>

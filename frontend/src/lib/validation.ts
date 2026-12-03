@@ -23,10 +23,11 @@ export function validateNewPassword(value: string): string | null {
   if (!value) {
     return 'Password is required.'
   }
-  if (value.length < MIN_PASSWORD_LENGTH) {
+  const utf8ByteLength = getUtf8ByteLength(value)
+  if (utf8ByteLength < MIN_PASSWORD_LENGTH || value.length < MIN_PASSWORD_LENGTH) {
     return `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.`
   }
-  if (getUtf8ByteLength(value) > MAX_PASSWORD_BYTES) {
+  if (utf8ByteLength > MAX_PASSWORD_BYTES) {
     return `Password must be at most ${MAX_PASSWORD_BYTES} bytes in UTF-8 encoding.`
   }
   return null
@@ -36,8 +37,8 @@ export function validateLoginPassword(value: string): string | null {
   if (!value) {
     return 'Password is required.'
   }
-  if (value.length > MAX_LOGIN_PASSWORD_LENGTH) {
-    return `Password must be at most ${MAX_LOGIN_PASSWORD_LENGTH} characters long.`
+  if (getUtf8ByteLength(value) > MAX_LOGIN_PASSWORD_LENGTH) {
+    return `Password must be at most ${MAX_LOGIN_PASSWORD_LENGTH} bytes in UTF-8 encoding.`
   }
   return null
 }

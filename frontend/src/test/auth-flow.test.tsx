@@ -69,14 +69,21 @@ describe('Authentication routes, validation, and role redirects', () => {
     ['SUPER_ADMIN', 'Platform Admin Portal'],
   ])('logs in %s and redirects to %s', async (role, expectedHeading) => {
     const user = userEvent.setup()
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      jsonResponse({
-        access_token: 'access-123',
-        refresh_token: 'refresh-123',
-        token_type: 'bearer',
-        user: makeUser(role),
-      }),
-    )
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/auth/login')) {
+        return jsonResponse({
+          access_token: 'access-123',
+          refresh_token: 'refresh-123',
+          token_type: 'bearer',
+          user: makeUser(role),
+        })
+      }
+      if (url.endsWith('/customer/jobs')) {
+        return jsonResponse([])
+      }
+      return jsonResponse({})
+    })
     vi.stubGlobal('fetch', fetchMock)
 
     renderApp(['/login'])
@@ -113,7 +120,13 @@ describe('Authentication routes, validation, and role redirects', () => {
     const pendingFetch = new Promise<Response>((resolve) => {
       resolveFetch = resolve
     })
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockReturnValueOnce(pendingFetch))
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      if (String(input).endsWith('/customer/jobs')) {
+        return Promise.resolve(jsonResponse([]))
+      }
+      return pendingFetch
+    })
+    vi.stubGlobal('fetch', fetchMock)
 
     renderApp(['/login'])
 
@@ -145,7 +158,12 @@ describe('Authentication routes, validation, and role redirects', () => {
 
   it('redirects authenticated users away from disallowed role routes to their own portal', async () => {
     setTokens('valid-access', 'valid-refresh')
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(makeUser('CUSTOMER')))
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/auth/me')) return jsonResponse(makeUser('CUSTOMER'))
+      if (url.endsWith('/customer/jobs')) return jsonResponse([])
+      return jsonResponse({})
+    })
     vi.stubGlobal('fetch', fetchMock)
 
     renderApp(['/admin'])
@@ -180,13 +198,139 @@ describe('Authentication routes, validation, and role redirects', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('verifies email token via POST /auth/verify-email and handles missing route 404', async () => {
+  it('submits customer registration to /auth/register and redirects to /customer', async () => {
+    const user = userEvent.setup()
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/auth/register')) {
+        return jsonResponse(
+          {
+            access_token: 'cust-acc',
+            refresh_token: 'cust-ref',
+            token_type: 'bearer',
+            user: makeUser('CUSTOMER', { email: 'newcust@example.com', full_name: 'Neha Verma' }),
+          },
+          201,
+        )
+      }
+      if (url.endsWith('/customer/jobs')) return jsonResponse([])
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderApp(['/register'])
+
+    await user.type(screen.getByLabelText(/full name/i), 'Neha Verma')
+    await user.type(screen.getByLabelText(/email address/i), 'newcust@example.com')
+    await user.type(screen.getByLabelText(/mobile number/i), '9876543210')
+    await user.type(screen.getByLabelText(/password/i), 'StrongPass123')
+    await user.click(screen.getByRole('button', { name: /create account/i }))
+
+    expect(await screen.findByRole('heading', { name: 'Customer Portal' })).toBeInTheDocument()
+    const regCall = fetchMock.mock.calls.find(([u]) => String(u).endsWith('/auth/register'))
+    expect(JSON.parse(String(regCall?.[1]?.body))).toEqual({
+      full_name: 'Neha Verma',
+      email: 'newcust@example.com',
+      mobile: '9876543210',
+      password: 'StrongPass123',
+    })
+  })
+
+  it('submits shop owner registration to /auth/register-shop and redirects to /owner', async () => {
+    const user = userEvent.setup()
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/auth/register-shop')) {
+        return jsonResponse(
+          {
+            access_token: 'owner-acc',
+            refresh_token: 'owner-ref',
+            token_type: 'bearer',
+            user: makeUser('SHOP_OWNER', { email: 'shop@example.com', full_name: 'Ravi Kumar' }),
+            shop_id: 'shop-99',
+            shop_code: 'SHOP1099',
+            shop_name: 'Campus Prints',
+            qr_target_url: 'http://localhost:5173/shop/SHOP1099',
+          },
+          201,
+        )
+      }
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderApp(['/register-shop'])
+
+    await user.type(screen.getByLabelText(/shop name/i), 'Campus Prints')
+    await user.type(screen.getByLabelText(/owner name/i), 'Ravi Kumar')
+    await user.type(screen.getByLabelText(/shop mobile/i), '9876543210')
+    await user.type(screen.getByLabelText(/business email/i), 'shop@example.com')
+    await user.type(screen.getByLabelText(/shop address/i), '12 College Road, Main Gate')
+    await user.type(screen.getByLabelText(/password/i), 'OwnerPass123')
+    await user.click(screen.getByLabelText(/a3 size/i))
+    await user.click(screen.getByRole('button', { name: /register shop/i }))
+
+    expect(await screen.findByRole('heading', { name: 'Shop Operations Portal' })).toBeInTheDocument()
+    const regShopCall = fetchMock.mock.calls.find(([u]) => String(u).endsWith('/auth/register-shop'))
+    expect(JSON.parse(String(regShopCall?.[1]?.body))).toMatchObject({
+      shop_name: 'Campus Prints',
+      owner_name: 'Ravi Kumar',
+      mobile: '9876543210',
+      email: 'shop@example.com',
+      supports_a3: true,
+      supports_color: true,
+      supports_duplex: true,
+    })
+  })
+
+  it('submits forgot-password and reset-password and scrubs reset token via history.replaceState', async () => {
+    const user = userEvent.setup()
+    const replaceStateSpy = vi.spyOn(window.history, 'replaceState')
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          message: 'If an account with that email exists, a password reset link has been sent.',
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ message: 'Password reset successfully.' }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderApp(['/forgot-password'])
+    await user.type(screen.getByLabelText(/email address/i), 'user@example.com')
+    await user.click(screen.getByRole('button', { name: /send reset link/i }))
+
+    expect(
+      await screen.findByText(/if an account with that email exists, a password reset link has been sent/i),
+    ).toBeInTheDocument()
+
+    renderApp(['/reset-password?token=secret-reset-tok'])
+    await waitFor(() => {
+      expect(replaceStateSpy).toHaveBeenCalledWith(null, '', window.location.pathname)
+    })
+
+    await user.type(screen.getByLabelText(/^new password/i), 'UpdatedPass123')
+    await user.type(screen.getByLabelText(/confirm new password/i), 'UpdatedPass123')
+    await user.click(screen.getByRole('button', { name: /reset password/i }))
+
+    expect(await screen.findByText('Password reset successfully.')).toBeInTheDocument()
+    const resetCall = fetchMock.mock.calls[1]
+    expect(JSON.parse(String(resetCall?.[1]?.body))).toEqual({
+      token: 'secret-reset-tok',
+      new_password: 'UpdatedPass123',
+    })
+  })
+
+  it('verifies email token via POST /auth/verify-email, scrubs token from URL, and handles 404', async () => {
+    const replaceStateSpy = vi.spyOn(window.history, 'replaceState')
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse({ message: 'Email verified successfully.' }))
     vi.stubGlobal('fetch', fetchMock)
 
     renderApp(['/verify-email?token=verify-tok-123'])
+    await waitFor(() => {
+      expect(replaceStateSpy).toHaveBeenCalledWith(null, '', window.location.pathname)
+    })
     expect(await screen.findByText('Email verified successfully.')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(
       'http://localhost:8000/auth/verify-email',
