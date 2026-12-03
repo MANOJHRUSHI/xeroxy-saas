@@ -39,11 +39,33 @@ def _make_doc_bytes() -> bytes:
     return b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
 
 
-def _make_docx_bytes() -> bytes:
+def _make_docx_bytes(
+    *,
+    metadata_pages: int | None = None,
+    word_count: int = 10,
+) -> bytes:
     buf = io.BytesIO()
+    words = " ".join(f"word{i}" for i in range(word_count))
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("[Content_Types].xml", "<Types></Types>")
-        zf.writestr("word/document.xml", "<w:document></w:document>")
+        zf.writestr(
+            "word/document.xml",
+            (
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                f"<w:body><w:p><w:r><w:t>{words}</w:t></w:r></w:p></w:body>"
+                "</w:document>"
+            ),
+        )
+        if metadata_pages is not None:
+            zf.writestr(
+                "docProps/app.xml",
+                (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+                    f"<Pages>{metadata_pages}</Pages>"
+                    "</Properties>"
+                ),
+            )
     return buf.getvalue()
 
 
@@ -257,26 +279,87 @@ def test_price_calculation_pdf_pages_and_non_pdf_unknown_pages(
         assert stored_path.exists()
         assert stored_path.is_relative_to((get_settings().uploads_dir).resolve())
 
-    # Valid DOCX, JPG, PNG, DOC: pages are unknown (None) and priced cleanly
+    # DOCX with metadata <Pages>3</Pages>, copies=2, BW (2.50/page, 1.00/copy):
+    # (2.50 * 3 * 2) + (1.00 * 2) = 15.00 + 2.00 = 17.00
+    docx_meta_res = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "2", "color_mode": "BW"},
+        files={
+            "file": (
+                "meta.docx",
+                _make_docx_bytes(metadata_pages=3),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert docx_meta_res.status_code == 201, docx_meta_res.text
+    docx_meta_job = docx_meta_res.json()
+    assert Decimal(docx_meta_job["total_amount"]) == Decimal("17.00")
+    assert docx_meta_job["page_count_estimated"] is False
+    assert docx_meta_job["items"][0]["total_pages"] == 3
+    assert docx_meta_job["items"][0]["selected_pages"] == 3
+    assert docx_meta_job["items"][0]["pages_status"] == "known"
+
+    # DOCX without metadata (~1200 words -> ceil(1200/500) = 3 pages), copies=2, BW -> 17.00
+    docx_words_res = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "2", "color_mode": "BW"},
+        files={
+            "file": (
+                "words.docx",
+                _make_docx_bytes(metadata_pages=None, word_count=1200),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert docx_words_res.status_code == 201, docx_words_res.text
+    docx_words_job = docx_words_res.json()
+    assert Decimal(docx_words_job["total_amount"]) == Decimal("17.00")
+    assert docx_words_job["page_count_estimated"] is True
+    assert docx_words_job["items"][0]["total_pages"] == 3
+
+    # JPG & PNG count as 1 page: copies=2, COLOR (12.00 * 1 * 2 + 1.00 * 2 = 26.00)
     for filename, payload, content_type in [
-        ("letter.docx", _make_docx_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
         ("photo.jpg", _make_jpg_bytes(), "image/jpeg"),
         ("scan.png", _make_png_bytes(), "image/png"),
-        ("legacy.doc", _make_doc_bytes(), "application/msword"),
     ]:
         res = client.post(
             "/customer/jobs",
             headers=cust_headers,
-            data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+            data={"shop_code": shop["shop_code"], "copies": "2", "color_mode": "COLOR"},
             files={"file": (filename, payload, content_type)},
         )
         assert res.status_code == 201, f"{filename} failed: {res.text}"
-        non_pdf_job = res.json()
-        assert non_pdf_job["status"] == JobStatus.PENDING.value
-        assert Decimal(non_pdf_job["total_amount"]) == Decimal("5.00")
-        assert non_pdf_job["items"][0]["total_pages"] is None
-        assert non_pdf_job["items"][0]["selected_pages"] is None
-        assert non_pdf_job["items"][0]["pages_status"] == "unknown"
+        img_job = res.json()
+        assert img_job["status"] == JobStatus.PENDING.value
+        assert Decimal(img_job["total_amount"]) == Decimal("26.00")
+        assert img_job["page_count_estimated"] is False
+        assert img_job["items"][0]["total_pages"] == 1
+        assert img_job["items"][0]["selected_pages"] == 1
+        assert img_job["items"][0]["pages_status"] == "known"
+
+    # Old DOC (pages unreadable): estimated flag visible to owner & customer, priced using page count * copies (not minimum order 5.00)
+    cust2 = _register_customer(client, idx=99)
+    cust2_headers = {"Authorization": f"Bearer {cust2['access_token']}"}
+    doc_res = client.post(
+        "/customer/jobs",
+        headers=cust2_headers,
+        data={"shop_code": shop["shop_code"], "copies": "3", "color_mode": "BW"},
+        files={"file": ("legacy.doc", _make_doc_bytes(), "application/msword")},
+    )
+    assert doc_res.status_code == 201, doc_res.text
+    doc_job = doc_res.json()
+    assert doc_job["page_count_estimated"] is True
+    assert Decimal(doc_job["total_amount"]) == Decimal("10.50")  # (2.50 * 1 * 3) + (1.00 * 3)
+    assert doc_job["items"][0]["pages_status"] == "estimated"
+    assert doc_job["items"][0]["total_pages"] == 1
+
+    owner_doc_view = client.get(f"/owner/jobs/{doc_job['id']}", headers=owner_headers)
+    assert owner_doc_view.status_code == 200
+    assert owner_doc_view.json()["page_count_estimated"] is True
+    assert owner_doc_view.json()["items"][0]["pages_status"] == "estimated"
 
 
 def test_customer_isolation_and_cancel_rules(client: TestClient) -> None:
@@ -436,7 +519,13 @@ def test_owner_and_staff_job_isolation_transitions_file_download_and_active_guar
     assert client.patch(f"/owner/jobs/{job_a['id']}/status", headers=headers_a, json={"status": "ACCEPTED"}).status_code == 403
 
 
-def test_rate_limiting_on_customer_job_upload(client: TestClient) -> None:
+def test_rate_limiting_on_customer_job_upload(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_PENDING_JOBS_PER_CUSTOMER", "20")
+    get_settings.cache_clear()
+
     shop = _register_shop(client, idx=7)
     cust = _register_customer(client, idx=6)
     headers = {"Authorization": f"Bearer {cust['access_token']}"}
@@ -458,3 +547,239 @@ def test_rate_limiting_on_customer_job_upload(client: TestClient) -> None:
         files={"file": ("rate.pdf", pdf_bytes, "application/pdf")},
     )
     assert blocked.status_code == 429
+
+
+def test_file_cleanup_on_cancel_and_reject_and_410_on_download(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=8)
+    cust = _register_customer(client, idx=7)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+
+    # Job 1: cancelled by customer -> file deleted, marked file_deleted, download returns 410
+    j1 = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("cancel_me.pdf", _make_pdf_bytes(1), "application/pdf")},
+    ).json()
+    with db_session_factory() as db:
+        j1_path = Path(
+            db.scalar(select(PrintJobItem.storage_path).where(PrintJobItem.print_job_id == uuid.UUID(j1["id"])))
+        )
+        assert j1_path.exists()
+
+    cancel_res = client.post(f"/customer/jobs/{j1['id']}/cancel", headers=cust_headers)
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["file_deleted"] is True
+    assert not j1_path.exists()
+    assert client.get(f"/owner/jobs/{j1['id']}/file", headers=owner_headers).status_code == 410
+
+    # Job 2: rejected by owner -> file deleted, marked file_deleted, download returns 410
+    j2 = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("reject_me.pdf", _make_pdf_bytes(1), "application/pdf")},
+    ).json()
+    with db_session_factory() as db:
+        j2_path = Path(
+            db.scalar(select(PrintJobItem.storage_path).where(PrintJobItem.print_job_id == uuid.UUID(j2["id"])))
+        )
+        assert j2_path.exists()
+
+    rej_res = client.patch(
+        f"/owner/jobs/{j2['id']}/status",
+        headers=owner_headers,
+        json={"status": "REJECTED"},
+    )
+    assert rej_res.status_code == 200
+    assert rej_res.json()["file_deleted"] is True
+    assert not j2_path.exists()
+    assert client.get(f"/owner/jobs/{j2['id']}/file", headers=owner_headers).status_code == 410
+
+
+def test_cleanup_files_script_is_idempotent_and_marks_410(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.scripts.cleanup_files import cleanup_expired_files
+
+    monkeypatch.setenv("FILE_RETENTION_DAYS", "7")
+    get_settings.cache_clear()
+
+    shop = _register_shop(client, idx=9)
+    cust = _register_customer(client, idx=8)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+
+    # Completed job older than 7 days -> should be cleaned up
+    j_old = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("old_done.pdf", _make_pdf_bytes(1), "application/pdf")},
+    ).json()
+    for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
+        assert (
+            client.patch(
+                f"/owner/jobs/{j_old['id']}/status",
+                headers=owner_headers,
+                json={"status": next_status},
+            ).status_code
+            == 200
+        )
+
+    # Pending job past expires_at -> should be cleaned up
+    j_exp = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("expired.pdf", _make_pdf_bytes(1), "application/pdf")},
+    ).json()
+
+    # Recent completed job -> should NOT be cleaned up
+    j_fresh = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("fresh_done.pdf", _make_pdf_bytes(1), "application/pdf")},
+    ).json()
+    for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
+        assert (
+            client.patch(
+                f"/owner/jobs/{j_fresh['id']}/status",
+                headers=owner_headers,
+                json={"status": next_status},
+            ).status_code
+            == 200
+        )
+
+    with db_session_factory() as db:
+        old_job = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(j_old["id"])))
+        old_job.updated_at = datetime.now(timezone.utc) - timedelta(days=8)
+        exp_item = db.scalar(select(PrintJobItem).where(PrintJobItem.print_job_id == uuid.UUID(j_exp["id"])))
+        exp_item.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        old_path = Path(
+            db.scalar(select(PrintJobItem.storage_path).where(PrintJobItem.print_job_id == uuid.UUID(j_old["id"])))
+        )
+        exp_path = Path(exp_item.storage_path)
+        fresh_path = Path(
+            db.scalar(select(PrintJobItem.storage_path).where(PrintJobItem.print_job_id == uuid.UUID(j_fresh["id"])))
+        )
+        db.commit()
+
+    # First run cleans up j_old and j_exp, keeps j_fresh
+    with db_session_factory() as db:
+        deleted_count = cleanup_expired_files(db)
+        assert deleted_count == 2
+
+    assert not old_path.exists()
+    assert not exp_path.exists()
+    assert fresh_path.exists()
+    assert client.get(f"/owner/jobs/{j_old['id']}/file", headers=owner_headers).status_code == 410
+    assert client.get(f"/owner/jobs/{j_exp['id']}/file", headers=owner_headers).status_code == 410
+    assert client.get(f"/owner/jobs/{j_fresh['id']}/file", headers=owner_headers).status_code == 200
+
+    # Second run is idempotent (deletes 0)
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db) == 0
+
+
+def test_upload_order_leaves_no_orphan_file_and_enforces_limits(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shop = _register_shop(client, idx=10)
+    cust = _register_customer(client, idx=9)
+    headers = {"Authorization": f"Bearer {cust['access_token']}"}
+    uploads_dir = get_settings().uploads_dir
+
+    # 1. Invalid shop_code: no file written to disk
+    bad_shop = client.post(
+        "/customer/jobs",
+        headers=headers,
+        data={"shop_code": "SHOP9999", "copies": "1", "color_mode": "BW"},
+        files={"file": ("orphan.pdf", _make_pdf_bytes(1), "application/pdf")},
+    )
+    assert bad_shop.status_code == 404
+    assert not uploads_dir.exists() or list(uploads_dir.iterdir()) == []
+
+    # 2. Expired trial shop: no file written to disk
+    with db_session_factory() as db:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        sub.ends_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+
+    exp_shop = client.post(
+        "/customer/jobs",
+        headers=headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("orphan2.pdf", _make_pdf_bytes(1), "application/pdf")},
+    )
+    assert exp_shop.status_code == 404
+    assert not uploads_dir.exists() or list(uploads_dir.iterdir()) == []
+
+    # Restore trial
+    with db_session_factory() as db:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        sub.ends_at = datetime.now(timezone.utc) + timedelta(days=3)
+        db.commit()
+
+    # 3. MAX_PAGES_PER_JOB limit enforced (set to 3 via env, upload 4 pages -> 400 and no file left)
+    monkeypatch.setenv("MAX_PAGES_PER_JOB", "3")
+    get_settings.cache_clear()
+    too_many_pages = client.post(
+        "/customer/jobs",
+        headers=headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("big.pdf", _make_pdf_bytes(4), "application/pdf")},
+    )
+    assert too_many_pages.status_code == 400
+    assert "page" in too_many_pages.json()["detail"].lower()
+    assert not uploads_dir.exists() or list(uploads_dir.iterdir()) == []
+
+    monkeypatch.setenv("MAX_PAGES_PER_JOB", "500")
+    get_settings.cache_clear()
+
+    # 4. MAX_PENDING_JOBS_PER_CUSTOMER (default 5): 5 succeed, 6th gives 400 and leaves no extra file
+    for i in range(5):
+        ok = client.post(
+            "/customer/jobs",
+            headers=headers,
+            data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+            files={"file": (f"ok{i}.pdf", _make_pdf_bytes(1), "application/pdf")},
+        )
+        assert ok.status_code == 201
+
+    assert len(list(uploads_dir.iterdir())) == 5
+    sixth = client.post(
+        "/customer/jobs",
+        headers=headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("sixth.pdf", _make_pdf_bytes(1), "application/pdf")},
+    )
+    assert sixth.status_code == 400
+    assert "pending" in sixth.json()["detail"].lower()
+    assert len(list(uploads_dir.iterdir())) == 5
+
+    # 5. If DB write fails after file save, orphan file is removed
+    monkeypatch.setenv("MAX_PENDING_JOBS_PER_CUSTOMER", "10")
+    get_settings.cache_clear()
+
+    def failing_commit(self):
+        raise RuntimeError("Simulated DB commit failure")
+
+    monkeypatch.setattr(Session, "commit", failing_commit)
+    with pytest.raises(RuntimeError, match="Simulated DB commit failure"):
+        client.post(
+            "/customer/jobs",
+            headers=headers,
+            data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+            files={"file": ("dbfail.pdf", _make_pdf_bytes(1), "application/pdf")},
+        )
+    assert len(list(uploads_dir.iterdir())) == 5

@@ -12,6 +12,7 @@ from app.models.user import User
 from app.schemas.jobs import PrintJobResponse
 from app.services.job_service import (
     cancel_customer_job,
+    check_customer_can_create_job,
     create_customer_print_job,
     get_customer_job,
     list_customer_jobs,
@@ -52,12 +53,27 @@ async def create_customer_job_endpoint(
     parsed_duplex = _parse_enum(duplex_mode, DuplexMode, "duplex_mode")
     parsed_paper = _parse_enum(paper_size, PaperSize, "paper_size")
 
+    # 1. Check shop_code, shop active/trial, options, and customer pending limit BEFORE writing any file
+    shop, pricing = check_customer_can_create_job(
+        db,
+        customer=current_user,
+        shop_code=shop_code,
+        color_mode=parsed_color,
+        duplex_mode=parsed_duplex,
+        paper_size=parsed_paper,
+        copies=copies,
+    )
+
+    # 2. Validate and store file
     upload_info = await validate_and_store_upload(file)
+
+    # 3. Persist job in DB; remove file if saving or DB write fails
     try:
         return create_customer_print_job(
             db,
             customer=current_user,
-            shop_code=shop_code,
+            shop=shop,
+            pricing=pricing,
             upload_info=upload_info,
             copies=copies,
             color_mode=parsed_color,

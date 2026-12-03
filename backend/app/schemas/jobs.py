@@ -57,6 +57,8 @@ class PrintJobResponse(BaseModel):
     total_amount: Decimal
     currency: str
     notes: Optional[str]
+    page_count_estimated: bool
+    file_deleted: bool
     created_at: datetime
     updated_at: datetime
     items: list[PrintJobItemResponse]

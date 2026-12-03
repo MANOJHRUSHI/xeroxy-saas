@@ -5,7 +5,7 @@ from typing import Optional
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -78,18 +78,14 @@ def resolve_public_shop(db: Session, shop_code: str) -> tuple[Shop, ShopPricing]
     return shop, pricing
 
 
-def calculate_job_price(
+def validate_shop_capabilities_and_copies(
     *,
     shop: Shop,
-    pricing: ShopPricing,
-    total_pages: Optional[int],
-    page_range_spec: str,
     color_mode: ColorMode,
     duplex_mode: DuplexMode,
     paper_size: PaperSize,
     copies: int,
-) -> tuple[Decimal, Optional[int]]:
-    """Validate options against shop capabilities and calculate authoritative total amount."""
+) -> None:
     if color_mode == ColorMode.COLOR and not shop.supports_color:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -111,18 +107,80 @@ def calculate_job_price(
             detail="Copies must be between 1 and 100.",
         )
 
-    selected_count: Optional[int] = None
-    if total_pages is not None:
+
+def check_customer_can_create_job(
+    db: Session,
+    *,
+    customer: User,
+    shop_code: str,
+    color_mode: ColorMode,
+    duplex_mode: DuplexMode,
+    paper_size: PaperSize,
+    copies: int,
+) -> tuple[Shop, ShopPricing]:
+    """Run pre-upload checks: shop existence/active/trial, options, then pending job limit."""
+    shop, pricing = resolve_public_shop(db, shop_code)
+    validate_shop_capabilities_and_copies(
+        shop=shop,
+        color_mode=color_mode,
+        duplex_mode=duplex_mode,
+        paper_size=paper_size,
+        copies=copies,
+    )
+
+    max_pending = get_settings().max_pending_jobs_per_customer
+    pending_count = (
+        db.scalar(
+            select(func.count(PrintJob.id)).where(
+                PrintJob.customer_id == customer.id,
+                PrintJob.status == JobStatus.PENDING,
+            )
+        )
+        or 0
+    )
+    if pending_count >= max_pending:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Pending job limit reached (maximum {max_pending} pending jobs per customer).",
+        )
+
+    return shop, pricing
+
+
+def calculate_job_price(
+    *,
+    shop: Shop,
+    pricing: ShopPricing,
+    file_type: str,
+    total_pages: int,
+    page_count_estimated: bool,
+    page_range_spec: str,
+    color_mode: ColorMode,
+    duplex_mode: DuplexMode,
+    paper_size: PaperSize,
+    copies: int,
+) -> tuple[Decimal, int]:
+    """Validate options against shop capabilities and calculate authoritative total amount."""
+    validate_shop_capabilities_and_copies(
+        shop=shop,
+        color_mode=color_mode,
+        duplex_mode=duplex_mode,
+        paper_size=paper_size,
+        copies=copies,
+    )
+
+    if file_type == "pdf":
         selected_pages = parse_page_range(page_range_spec, total_pages)
         selected_count = len(selected_pages)
-        base_rate = pricing.color_per_page if color_mode == ColorMode.COLOR else pricing.bw_per_page
-        paper_surcharge = (
-            pricing.a3_surcharge_per_page if paper_size == PaperSize.A3 else pricing.a4_surcharge_per_page
-        )
-        effective_page_rate = _q(base_rate + paper_surcharge)
-        pages_subtotal = _q(effective_page_rate * Decimal(selected_count * copies))
     else:
-        pages_subtotal = Decimal("0.00")
+        selected_count = total_pages
+
+    base_rate = pricing.color_per_page if color_mode == ColorMode.COLOR else pricing.bw_per_page
+    paper_surcharge = (
+        pricing.a3_surcharge_per_page if paper_size == PaperSize.A3 else pricing.a4_surcharge_per_page
+    )
+    effective_page_rate = _q(base_rate + paper_surcharge)
+    pages_subtotal = _q(effective_page_rate * Decimal(selected_count * copies))
 
     duplex_or_sided_fee = _q(
         pricing.double_sided_fee if duplex_mode == DuplexMode.DOUBLE else pricing.single_sided_fee
@@ -130,8 +188,26 @@ def calculate_job_price(
     copy_handling_fee = _q(pricing.copy_handling_fee * Decimal(copies))
 
     raw_total = _q(pages_subtotal + duplex_or_sided_fee + copy_handling_fee)
-    final_amount = _q(max(raw_total, _q(pricing.minimum_order_amount)))
+    if file_type == "doc" and page_count_estimated:
+        final_amount = raw_total
+    else:
+        final_amount = _q(max(raw_total, _q(pricing.minimum_order_amount)))
     return final_amount, selected_count
+
+
+def _delete_job_files(db: Session, job: PrintJob) -> None:
+    uploads_root = get_settings().uploads_dir.resolve()
+    now = datetime.now(timezone.utc)
+    items = db.scalars(
+        select(PrintJobItem).where(PrintJobItem.print_job_id == job.id)
+    ).all()
+    for item in items:
+        file_path = Path(item.storage_path).resolve()
+        if file_path.is_relative_to(uploads_root):
+            file_path.unlink(missing_ok=True)
+        if item.file_deleted_at is None:
+            item.file_deleted_at = now
+    job.file_deleted = True
 
 
 def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = None) -> PrintJobResponse:
@@ -142,6 +218,7 @@ def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = N
     items = db.scalars(
         select(PrintJobItem).where(PrintJobItem.print_job_id == job.id)
     ).all()
+    pages_status = "estimated" if job.page_count_estimated else "known"
     return PrintJobResponse(
         id=job.id,
         job_code=job.job_code,
@@ -152,6 +229,8 @@ def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = N
         total_amount=job.total_amount,
         currency=job.currency,
         notes=job.notes,
+        page_count_estimated=job.page_count_estimated,
+        file_deleted=job.file_deleted,
         created_at=job.created_at,
         updated_at=job.updated_at,
         items=[
@@ -161,7 +240,7 @@ def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = N
                 file_size_bytes=item.file_size_bytes,
                 total_pages=item.total_pdf_pages,
                 selected_pages=item.selected_page_count,
-                pages_status="known" if item.total_pdf_pages is not None else "unknown",
+                pages_status=pages_status,
                 page_range_spec=item.page_range_spec,
                 color_mode=item.color_mode,
                 duplex_mode=item.duplex_mode,
@@ -182,7 +261,8 @@ def create_customer_print_job(
     db: Session,
     *,
     customer: User,
-    shop_code: str,
+    shop: Shop,
+    pricing: ShopPricing,
     upload_info: SavedUploadInfo,
     copies: int,
     color_mode: ColorMode,
@@ -192,13 +272,14 @@ def create_customer_print_job(
     notes: Optional[str],
     ip_address: Optional[str] = None,
 ) -> PrintJobResponse:
-    shop, pricing = resolve_public_shop(db, shop_code)
     normalized_range = (page_range or "ALL").strip() or "ALL"
 
     total_amount, selected_pages = calculate_job_price(
         shop=shop,
         pricing=pricing,
+        file_type=upload_info.file_type,
         total_pages=upload_info.total_pages,
+        page_count_estimated=upload_info.page_count_estimated,
         page_range_spec=normalized_range,
         color_mode=color_mode,
         duplex_mode=duplex_mode,
@@ -215,51 +296,58 @@ def create_customer_print_job(
         total_amount=total_amount,
         currency=pricing.currency,
         notes=cleaned_notes,
+        page_count_estimated=upload_info.page_count_estimated,
+        file_deleted=False,
     )
-    db.add(job)
-    db.flush()
+    try:
+        db.add(job)
+        db.flush()
 
-    item = PrintJobItem(
-        print_job_id=job.id,
-        shop_id=shop.id,
-        original_filename=upload_info.original_filename,
-        stored_filename=upload_info.stored_filename,
-        storage_path=str(upload_info.storage_path),
-        file_size_bytes=upload_info.file_size_bytes,
-        sha256_hash=upload_info.sha256_hash,
-        total_pdf_pages=upload_info.total_pages,
-        page_range_spec=normalized_range,
-        selected_page_count=selected_pages,
-        color_mode=color_mode,
-        duplex_mode=duplex_mode,
-        paper_size=paper_size,
-        copies=copies,
-        calculated_price=total_amount,
-        expires_at=upload_info.expires_at,
-    )
-    db.add(item)
-
-    db.add(
-        PrintJobLog(
+        item = PrintJobItem(
             print_job_id=job.id,
-            actor_type=ActorType.CUSTOMER,
-            actor_id=str(customer.id),
-            previous_status=None,
-            new_status=JobStatus.PENDING.value,
-            message="Customer submitted print job.",
+            shop_id=shop.id,
+            original_filename=upload_info.original_filename,
+            stored_filename=upload_info.stored_filename,
+            storage_path=str(upload_info.storage_path),
+            file_size_bytes=upload_info.file_size_bytes,
+            sha256_hash=upload_info.sha256_hash,
+            total_pdf_pages=upload_info.total_pages,
+            page_range_spec=normalized_range,
+            selected_page_count=selected_pages,
+            color_mode=color_mode,
+            duplex_mode=duplex_mode,
+            paper_size=paper_size,
+            copies=copies,
+            calculated_price=total_amount,
+            expires_at=upload_info.expires_at,
         )
-    )
-    record_audit(
-        db,
-        action="CUSTOMER_JOB_CREATE",
-        resource_type="print_job",
-        resource_id=str(job.id),
-        user_id=customer.id,
-        shop_id=shop.id,
-        ip_address=ip_address,
-        metadata={"job_code": job.job_code, "amount": str(total_amount)},
-    )
-    db.commit()
+        db.add(item)
+
+        db.add(
+            PrintJobLog(
+                print_job_id=job.id,
+                actor_type=ActorType.CUSTOMER,
+                actor_id=str(customer.id),
+                previous_status=None,
+                new_status=JobStatus.PENDING.value,
+                message="Customer submitted print job.",
+            )
+        )
+        record_audit(
+            db,
+            action="CUSTOMER_JOB_CREATE",
+            resource_type="print_job",
+            resource_id=str(job.id),
+            user_id=customer.id,
+            shop_id=shop.id,
+            ip_address=ip_address,
+            metadata={"job_code": job.job_code, "amount": str(total_amount)},
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(job)
     return _build_job_response(db, job, shop_code=shop.shop_code)
 
@@ -303,6 +391,7 @@ def cancel_customer_job(
 
     prev = job.status.value
     job.status = JobStatus.CANCELLED
+    _delete_job_files(db, job)
     db.add(
         PrintJobLog(
             print_job_id=job.id,
@@ -370,6 +459,9 @@ def update_shop_job_status(
 
     prev = job.status.value
     job.status = new_status
+    if new_status == JobStatus.REJECTED:
+        _delete_job_files(db, job)
+
     actor_type = ActorType.SHOP_OWNER if user.role == UserRole.SHOP_OWNER else ActorType.STAFF
     db.add(
         PrintJobLog(
@@ -406,11 +498,17 @@ def resolve_shop_job_file(
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
 
+    if job.file_deleted:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Job file has been deleted.")
+
     item = db.scalar(
         select(PrintJobItem).where(PrintJobItem.print_job_id == job.id, PrintJobItem.shop_id == shop.id)
     )
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file not found.")
+
+    if item.file_deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Job file has been deleted.")
 
     uploads_root = get_settings().uploads_dir.resolve()
     file_path = Path(item.storage_path).resolve()

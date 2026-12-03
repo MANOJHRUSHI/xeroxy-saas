@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     storage_dir: str = "./storage"
     max_upload_mb: int = Field(default=20, ge=1)
     file_retention_hours: int = Field(default=24, ge=1)
+    file_retention_days: int = Field(default=7, ge=1)
+    max_pending_jobs_per_customer: int = Field(default=5, ge=1)
+    max_pages_per_job: int = Field(default=500, ge=1)
     rate_limit_enabled: bool = True
     trusted_proxy_count: int = Field(default=0, ge=0)
 

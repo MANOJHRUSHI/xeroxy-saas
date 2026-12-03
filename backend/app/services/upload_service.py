@@ -1,10 +1,12 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import math
 from pathlib import Path
 import re
 from typing import Optional
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 
 from fastapi import HTTPException, UploadFile, status
@@ -13,6 +15,7 @@ from pypdf import PdfReader
 from app.core.config import get_settings
 
 UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
+WORDS_PER_DOCX_PAGE = 500
 _PAGE_TOKEN_RE = re.compile(r"^\d+(-\d+)?$")
 
 PDF_MAGIC = b"%PDF-"
@@ -56,7 +59,8 @@ class SavedUploadInfo:
     file_size_bytes: int
     sha256_hash: str
     file_type: str
-    total_pages: Optional[int]
+    total_pages: int
+    page_count_estimated: bool
     expires_at: datetime
 
 
@@ -66,8 +70,33 @@ def sanitize_filename(name: Optional[str], fallback: str = "document") -> str:
     return cleaned[:200] or fallback
 
 
-def _verify_file_content(file_path: Path, expected_type: str, header_bytes: bytes) -> Optional[int]:
-    """Verify actual file content matches the expected type. Returns page count for PDFs, else None."""
+def _count_docx_pages(zf: zipfile.ZipFile) -> tuple[int, bool]:
+    """Read DOCX page count from docProps/app.xml, or estimate from word count (~500 words/page)."""
+    names = set(zf.namelist())
+    if "docProps/app.xml" in names:
+        try:
+            app_root = ET.fromstring(zf.read("docProps/app.xml"))
+            for elem in app_root.iter():
+                if elem.tag.split("}")[-1] == "Pages" and elem.text:
+                    pages_val = int(elem.text.strip())
+                    if pages_val >= 1:
+                        return pages_val, False
+        except (ET.ParseError, ValueError):
+            pass
+
+    doc_root = ET.fromstring(zf.read("word/document.xml"))
+    text = " ".join(doc_root.itertext())
+    word_count = len(text.split())
+    estimated_pages = max(1, math.ceil(word_count / WORDS_PER_DOCX_PAGE))
+    return estimated_pages, True
+
+
+def _verify_file_content(
+    file_path: Path,
+    expected_type: str,
+    header_bytes: bytes,
+) -> tuple[int, bool]:
+    """Verify real file signature/structure. Returns (total_pages, page_count_estimated)."""
     if expected_type == "pdf":
         if not header_bytes.startswith(PDF_MAGIC):
             raise HTTPException(
@@ -87,7 +116,7 @@ def _verify_file_content(file_path: Path, expected_type: str, header_bytes: byte
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="PDF contains zero pages.",
                 )
-            return total_pages
+            return total_pages, False
         except HTTPException:
             raise
         except Exception as exc:
@@ -102,7 +131,7 @@ def _verify_file_content(file_path: Path, expected_type: str, header_bytes: byte
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid file signature. File is not a valid PNG image.",
             )
-        return None
+        return 1, False
 
     if expected_type == "jpg":
         if not header_bytes.startswith(JPEG_MAGIC):
@@ -110,7 +139,7 @@ def _verify_file_content(file_path: Path, expected_type: str, header_bytes: byte
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid file signature. File is not a valid JPEG image.",
             )
-        return None
+        return 1, False
 
     if expected_type == "doc":
         if not header_bytes.startswith(OLE2_DOC_MAGIC):
@@ -118,7 +147,8 @@ def _verify_file_content(file_path: Path, expected_type: str, header_bytes: byte
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid file signature. File is not a valid DOC document.",
             )
-        return None
+        # Legacy binary .doc page counts are not reliably readable without external converters
+        return 1, True
 
     if expected_type == "docx":
         if not header_bytes.startswith(ZIP_MAGIC):
@@ -134,6 +164,7 @@ def _verify_file_content(file_path: Path, expected_type: str, header_bytes: byte
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="Invalid DOCX archive structure.",
                     )
+                return _count_docx_pages(zf)
         except HTTPException:
             raise
         except Exception as exc:
@@ -141,7 +172,6 @@ def _verify_file_content(file_path: Path, expected_type: str, header_bytes: byte
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Corrupted or unreadable DOCX document.",
             ) from exc
-        return None
 
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
@@ -150,9 +180,8 @@ def _verify_file_content(file_path: Path, expected_type: str, header_bytes: byte
 
 
 async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
-    """Validate uploaded file extension, size, and real content signature; store with random safe filename."""
+    """Validate extension, size, real content signature, and max pages; store with random filename."""
     settings = get_settings()
-    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
     max_bytes = settings.max_upload_bytes
 
     raw_ext = Path(upload.filename or "").suffix.lower()
@@ -170,6 +199,7 @@ async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
             detail=f"File exceeds maximum allowed size of {settings.max_upload_mb} MB.",
         )
 
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
     canonical_ext = TYPE_CANONICAL_EXT[expected_type]
     stored_filename = f"{uuid.uuid4().hex}{canonical_ext}"
     temp_path = settings.uploads_dir / f"{stored_filename}.part"
@@ -203,10 +233,21 @@ async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
                 detail="Uploaded file is empty.",
             )
 
-        total_pages = _verify_file_content(temp_path, expected_type, bytes(header_buf))
+        total_pages, page_count_estimated = _verify_file_content(
+            temp_path,
+            expected_type,
+            bytes(header_buf),
+        )
+        if total_pages > settings.max_pages_per_job:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Document exceeds maximum allowed pages per job ({settings.max_pages_per_job}).",
+            )
+
         temp_path.replace(storage_path)
     except Exception:
         temp_path.unlink(missing_ok=True)
+        storage_path.unlink(missing_ok=True)
         raise
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.file_retention_hours)
@@ -218,6 +259,7 @@ async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
         sha256_hash=hasher.hexdigest(),
         file_type=expected_type,
         total_pages=total_pages,
+        page_count_estimated=page_count_estimated,
         expires_at=expires_at,
     )
 
