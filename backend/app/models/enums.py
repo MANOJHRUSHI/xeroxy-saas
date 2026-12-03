@@ -90,6 +90,7 @@ class SubscriptionPaymentStatus(str, enum.Enum):
     CREATED = "CREATED"
     PAID = "PAID"
     FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
 
 
 class PlanPeriod(str, enum.Enum):

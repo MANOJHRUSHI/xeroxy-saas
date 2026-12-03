@@ -1,7 +1,8 @@
-import json
 from functools import lru_cache
+import json
 from pathlib import Path
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -54,6 +55,7 @@ class Settings(BaseSettings):
     trial_duration_days: int = Field(default=3, ge=1)
     trial_max_devices: int = Field(default=5, ge=1)
     trial_max_jobs_per_month: int | None = Field(default=None, ge=1)
+    shop_timezone: str = "Asia/Kolkata"
 
     # Email service settings (SMTP or HTTP API)
     email_from: str = "no-reply@xeroxy.local"
@@ -81,6 +83,18 @@ class Settings(BaseSettings):
         if normalized not in {"demo", "razorpay"}:
             raise ValueError("PAYMENTS_PROVIDER must be 'demo' or 'razorpay'.")
         return normalized
+
+    @field_validator("shop_timezone", mode="before")
+    @classmethod
+    def validate_shop_timezone(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "Asia/Kolkata"
+        cleaned = value.strip()
+        try:
+            ZoneInfo(cleaned)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Invalid SHOP_TIMEZONE: '{cleaned}'.") from exc
+        return cleaned
 
     @field_validator("frontend_base_url", mode="before")
     @classmethod

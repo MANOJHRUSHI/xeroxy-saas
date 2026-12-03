@@ -26,6 +26,7 @@ class SubscriptionDetailResponse(BaseModel):
     id: uuid.UUID
     shop_id: uuid.UUID
     plan_code: str
+    next_plan_code: Optional[str] = None
     plan_name: str
     plan: Optional[PublicPlanResponse] = None
     status: SubscriptionStatus
@@ -51,6 +52,7 @@ class SubscriptionCheckoutResponse(BaseModel):
     payment_id: uuid.UUID
     shop_id: uuid.UUID
     plan_code: str
+    next_plan_code: Optional[str] = None
     plan_name: str
     amount_paise: int
     currency: str
@@ -76,6 +78,7 @@ class SubscriptionConfirmResponse(BaseModel):
     payment_id: uuid.UUID
     payment_status: SubscriptionPaymentStatus
     plan_code: str
+    next_plan_code: Optional[str] = None
     subscription_status: SubscriptionStatus
     starts_at: datetime
     ends_at: Optional[datetime]
@@ -103,6 +106,7 @@ class AdminSubscriptionResponse(BaseModel):
     shop_code: str
     shop_name: str
     plan_code: str
+    next_plan_code: Optional[str] = None
     status: SubscriptionStatus
     starts_at: datetime
     ends_at: Optional[datetime]
@@ -113,6 +117,10 @@ class AdminSubscriptionResponse(BaseModel):
 
 class AdminExtendSubscriptionRequest(BaseModel):
     days: int = Field(..., ge=1, le=3650)
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class AdminShopActionRequest(BaseModel):
     reason: str = Field(..., min_length=3, max_length=500)
 
 

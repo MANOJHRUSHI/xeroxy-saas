@@ -3,6 +3,7 @@ from decimal import Decimal
 import math
 from typing import Optional
 import uuid
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -11,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.models.billing import Plan, SubscriptionEvent, SubscriptionPayment
 from app.models.device import Device
-from app.models.enums import SubscriptionPaymentStatus, SubscriptionStatus
+from app.models.enums import JobStatus, SubscriptionPaymentStatus, SubscriptionStatus
 from app.models.job import PrintJob
 from app.models.shop import Shop, Subscription
 from app.models.user import User
@@ -29,6 +30,12 @@ from app.schemas.subscriptions import (
 from app.services.audit_service import record_audit
 from app.services.payment_provider import DemoProvider, get_payment_provider
 
+NON_COUNTED_JOB_STATUSES = (
+    JobStatus.REJECTED,
+    JobStatus.CANCELLED,
+    JobStatus.EXPIRED,
+)
+
 
 def _utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
@@ -36,9 +43,22 @@ def _utc(dt: datetime) -> datetime:
     return dt
 
 
-def _utc_month_start(now: Optional[datetime] = None) -> datetime:
-    ref = now or datetime.now(timezone.utc)
-    return datetime(ref.year, ref.month, 1, tzinfo=timezone.utc)
+def _shop_month_bounds_utc(now: Optional[datetime] = None) -> tuple[datetime, datetime, str]:
+    """Compute [month_start_utc, month_end_utc) for the current calendar month in SHOP_TIMEZONE."""
+    tz_name = get_settings().shop_timezone
+    tz = ZoneInfo(tz_name)
+    ref_utc = _utc(now) if now is not None else datetime.now(timezone.utc)
+    local_now = ref_utc.astimezone(tz)
+    local_month_start = datetime(local_now.year, local_now.month, 1, 0, 0, 0, tzinfo=tz)
+    if local_now.month == 12:
+        next_month_start = datetime(local_now.year + 1, 1, 1, 0, 0, 0, tzinfo=tz)
+    else:
+        next_month_start = datetime(local_now.year, local_now.month + 1, 1, 0, 0, 0, tzinfo=tz)
+    return (
+        local_month_start.astimezone(timezone.utc),
+        next_month_start.astimezone(timezone.utc),
+        tz_name,
+    )
 
 
 def evaluate_subscription_state(
@@ -49,17 +69,23 @@ def evaluate_subscription_state(
     commit_if_changed: bool = True,
 ) -> tuple[SubscriptionStatus, bool, int, int, Optional[str]]:
     """
-    Lazily compute and persist subscription lifecycle transitions (TRIAL/ACTIVE/PAST_DUE/EXPIRED/CANCELLED).
+    Lazily compute and persist subscription lifecycle transitions
+    (TRIAL, ACTIVE, PAST_DUE, EXPIRED, SUSPENDED, CANCELLED) and scheduled downgrades.
     Returns (effective_status, in_grace, days_left, grace_days_left, warning).
     """
-    current = now or datetime.now(timezone.utc)
+    current = _utc(now) if now is not None else datetime.now(timezone.utc)
     settings = get_settings()
 
-    if sub.status in (
-        SubscriptionStatus.EXPIRED,
-        SubscriptionStatus.CANCELLED,
-        SubscriptionStatus.SUSPENDED,
-    ):
+    if sub.status == SubscriptionStatus.SUSPENDED:
+        return (
+            SubscriptionStatus.SUSPENDED,
+            False,
+            0,
+            0,
+            "Your shop subscription is suspended. Please contact support.",
+        )
+
+    if sub.status in (SubscriptionStatus.EXPIRED, SubscriptionStatus.CANCELLED):
         return (
             sub.status,
             False,
@@ -74,20 +100,52 @@ def evaluate_subscription_state(
     ends_at = _utc(sub.ends_at)
     if current < ends_at:
         days_left = max(1, math.ceil((ends_at - current).total_seconds() / 86400))
-        warning = (
-            "Subscription is scheduled to cancel at period end."
-            if sub.cancel_at_period_end
-            else None
-        )
+        warning = None
+        if sub.cancel_at_period_end:
+            warning = "Subscription is scheduled to cancel at period end."
+        elif sub.next_plan_code:
+            warning = f"Subscription will switch to {sub.next_plan_code} at period end."
         return sub.status, False, days_left, 0, warning
 
-    # Period has ended: trials and cancel_at_period_end subscriptions expire immediately (no grace)
+    # If a paid downgrade was scheduled via next_plan_code and period ended, activate it cleanly
     is_trial = sub.status == SubscriptionStatus.TRIAL or (
         sub.plan_code == "FREE_TRIAL" and sub.plan_name == "FREE_TRIAL"
     )
+    if not is_trial and not sub.cancel_at_period_end and sub.next_plan_code:
+        next_plan = db.scalar(select(Plan).where(Plan.code == sub.next_plan_code))
+        if next_plan is not None:
+            new_start = ends_at
+            new_end = ends_at + timedelta(days=next_plan.billing_period_days)
+            sub.plan_id = next_plan.id
+            sub.plan_code = next_plan.code
+            sub.plan_name = next_plan.code
+            sub.next_plan_code = None
+            sub.starts_at = new_start
+            sub.ends_at = new_end
+            sub.status = SubscriptionStatus.ACTIVE
+            db.add(
+                SubscriptionEvent(
+                    subscription_id=sub.id,
+                    event_type="SCHEDULED_DOWNGRADE_ACTIVATED",
+                    payload_json={
+                        "plan_code": next_plan.code,
+                        "starts_at": new_start.isoformat(),
+                        "ends_at": new_end.isoformat(),
+                    },
+                )
+            )
+            ends_at = _utc(new_end)
+            if current < ends_at:
+                days_left = max(1, math.ceil((ends_at - current).total_seconds() / 86400))
+                if commit_if_changed:
+                    db.commit()
+                return SubscriptionStatus.ACTIVE, False, days_left, 0, None
+
+    # Period ended: trials and cancel_at_period_end expire immediately without grace
     if is_trial or sub.cancel_at_period_end:
         event_name = "TRIAL_EXPIRED" if is_trial else "SUBSCRIPTION_EXPIRED"
         sub.status = SubscriptionStatus.EXPIRED
+        sub.next_plan_code = None
         db.add(
             SubscriptionEvent(
                 subscription_id=sub.id,
@@ -105,7 +163,7 @@ def evaluate_subscription_state(
             "Your shop subscription or trial has expired. Please renew your plan.",
         )
 
-    # Paid period ended without cancel_at_period_end -> GRACE_DAYS grace window
+    # Paid period ended without cancel_at_period_end -> GRACE_DAYS window
     grace_ends_at = ends_at + timedelta(days=settings.grace_days)
     if settings.grace_days > 0 and current < grace_ends_at:
         grace_left = max(1, math.ceil((grace_ends_at - current).total_seconds() / 86400))
@@ -134,7 +192,7 @@ def evaluate_subscription_state(
             f"({grace_left} day(s) remaining). Please renew to avoid service interruption.",
         )
 
-    # Grace period exhausted -> EXPIRED
+    # Grace exhausted -> EXPIRED
     sub.status = SubscriptionStatus.EXPIRED
     db.add(
         SubscriptionEvent(
@@ -158,7 +216,7 @@ def get_plan_limits_for_subscription(
     db: Session,
     sub: Optional[Subscription],
 ) -> tuple[Optional[Plan], int, Optional[int]]:
-    """Resolve current plan row and limits (max_devices, max_jobs_per_month) dynamically from DB/config."""
+    """Resolve active Plan row and limits (max_devices, max_jobs_per_month) dynamically from DB/config."""
     settings = get_settings()
     plan: Optional[Plan] = None
     if sub is not None:
@@ -175,8 +233,18 @@ def get_plan_limits_for_subscription(
     return plan, settings.trial_max_devices, settings.trial_max_jobs_per_month
 
 
-def get_shop_usage(db: Session, shop_id: uuid.UUID) -> tuple[int, int]:
-    """Return (active_devices_count, jobs_created_in_current_utc_month)."""
+def get_shop_usage(
+    db: Session,
+    shop_id: uuid.UUID,
+    *,
+    now: Optional[datetime] = None,
+) -> tuple[int, int]:
+    """
+    Return (active_devices_count, billable_jobs_in_shop_month).
+    Counts only jobs created in the current calendar month in SHOP_TIMEZONE,
+    and excludes REJECTED, CANCELLED, and EXPIRED jobs so failed/aborted jobs
+    do not consume the shop's monthly plan quota.
+    """
     devices_used = (
         db.scalar(
             select(func.count(Device.id)).where(
@@ -187,12 +255,15 @@ def get_shop_usage(db: Session, shop_id: uuid.UUID) -> tuple[int, int]:
         )
         or 0
     )
-    month_start = _utc_month_start()
+    month_start_utc, month_end_utc, _ = _shop_month_bounds_utc(now)
+    # Count only jobs that are NOT REJECTED, CANCELLED, or EXPIRED in SHOP_TIMEZONE calendar month.
     jobs_this_month = (
         db.scalar(
             select(func.count(PrintJob.id)).where(
                 PrintJob.shop_id == shop_id,
-                PrintJob.created_at >= month_start,
+                PrintJob.created_at >= month_start_utc,
+                PrintJob.created_at < month_end_utc,
+                PrintJob.status.notin_(NON_COUNTED_JOB_STATUSES),
             )
         )
         or 0
@@ -201,6 +272,12 @@ def get_shop_usage(db: Session, shop_id: uuid.UUID) -> tuple[int, int]:
 
 
 def enforce_device_limit(db: Session, shop_id: uuid.UUID) -> None:
+    # Lock the Shop row (FOR UPDATE in PostgreSQL) while counting devices and inserting;
+    # note SQLite ignores FOR UPDATE locks at runtime, so race serialization is enforced in Postgres.
+    shop = db.scalar(select(Shop).where(Shop.id == shop_id).with_for_update())
+    if not shop:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found.")
+
     sub = db.scalar(select(Subscription).where(Subscription.shop_id == shop_id))
     _, max_devices, _ = get_plan_limits_for_subscription(db, sub)
     devices_used, _ = get_shop_usage(db, shop_id)
@@ -213,6 +290,12 @@ def enforce_device_limit(db: Session, shop_id: uuid.UUID) -> None:
 
 
 def enforce_monthly_job_limit(db: Session, shop_id: uuid.UUID) -> None:
+    # Lock the Shop row (FOR UPDATE in PostgreSQL) while counting monthly jobs and inserting;
+    # note SQLite ignores FOR UPDATE locks at runtime, so race serialization is enforced in Postgres.
+    shop = db.scalar(select(Shop).where(Shop.id == shop_id).with_for_update())
+    if not shop:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found.")
+
     sub = db.scalar(select(Subscription).where(Subscription.shop_id == shop_id))
     _, _, max_jobs = get_plan_limits_for_subscription(db, sub)
     if max_jobs is None:
@@ -221,7 +304,8 @@ def enforce_monthly_job_limit(db: Session, shop_id: uuid.UUID) -> None:
     if jobs_this_month >= max_jobs:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Monthly print job limit reached for this shop's plan ({max_jobs} jobs/month in UTC calendar month).",
+            detail=f"Monthly print job limit reached for this shop's plan "
+            f"({max_jobs} jobs/month in {get_settings().shop_timezone}).",
         )
 
 
@@ -245,6 +329,7 @@ def get_owner_subscription_detail(db: Session, shop: Shop) -> SubscriptionDetail
         id=sub.id,
         shop_id=sub.shop_id,
         plan_code=sub.plan_code,
+        next_plan_code=sub.next_plan_code,
         plan_name=sub.plan_name,
         plan=PublicPlanResponse.model_validate(plan) if plan else None,
         status=eff_status,
@@ -259,7 +344,7 @@ def get_owner_subscription_detail(db: Session, shop: Shop) -> SubscriptionDetail
         max_devices=max_devices,
         jobs_used_this_month=jobs_this_month,
         max_jobs_per_month=max_jobs,
-        usage_period="UTC_MONTH",
+        usage_period=get_settings().shop_timezone,
     )
 
 
@@ -288,22 +373,25 @@ def checkout_subscription(
         )
     )
     if existing:
-        existing.amount_paise = plan.price_paise
-        existing.billing_period_days = plan.billing_period_days
-        db.commit()
-        db.refresh(existing)
-        return SubscriptionCheckoutResponse(
-            payment_id=existing.id,
-            shop_id=shop.id,
-            plan_code=plan.code,
-            plan_name=plan.name,
-            amount_paise=existing.amount_paise,
-            currency=existing.currency,
-            provider=existing.provider,
-            provider_order_id=existing.provider_order_id,
-            status=existing.status,
-            billing_period_days=existing.billing_period_days,
-        )
+        if (
+            existing.amount_paise == plan.price_paise
+            and existing.billing_period_days == plan.billing_period_days
+        ):
+            return SubscriptionCheckoutResponse(
+                payment_id=existing.id,
+                shop_id=shop.id,
+                plan_code=plan.code,
+                plan_name=plan.name,
+                amount_paise=existing.amount_paise,
+                currency=existing.currency,
+                provider=existing.provider,
+                provider_order_id=existing.provider_order_id,
+                status=existing.status,
+                billing_period_days=existing.billing_period_days,
+            )
+        # Plan price or period changed since unpaid checkout was created: cancel old order and create a new one
+        existing.status = SubscriptionPaymentStatus.CANCELLED
+        db.flush()
 
     provider = get_payment_provider()
     provider_order = provider.create_order(
@@ -420,6 +508,7 @@ def _activate_or_extend_subscription(
             payment_id=sub_payment.id,
             payment_status=sub_payment.status,
             plan_code=sub.plan_code,
+            next_plan_code=sub.next_plan_code,
             subscription_status=sub.status,
             starts_at=sub.starts_at,
             ends_at=sub.ends_at,
@@ -436,6 +525,43 @@ def _activate_or_extend_subscription(
     sub_payment.provider_payment_id = sub_payment.provider_payment_id or provider_payment_id
     sub_payment.verified_at = now
 
+    # Admin-suspended shops NEVER become ACTIVE through payment; store payment as PAID and keep SUSPENDED.
+    if sub.status == SubscriptionStatus.SUSPENDED:
+        db.add(
+            SubscriptionEvent(
+                subscription_id=sub.id,
+                event_type="PAYMENT_RECEIVED_WHILE_SUSPENDED",
+                payload_json={
+                    "payment_id": str(sub_payment.id),
+                    "plan_code": plan.code,
+                    "amount_paise": sub_payment.amount_paise,
+                },
+            )
+        )
+        record_audit(
+            db,
+            action=audit_action,
+            resource_type="subscription_payment",
+            resource_id=str(sub_payment.id),
+            user_id=owner.id,
+            shop_id=sub.shop_id,
+            ip_address=ip_address,
+            metadata={"status": "PAID_WHILE_SUSPENDED", "plan_code": plan.code},
+        )
+        db.commit()
+        db.refresh(sub_payment)
+        db.refresh(sub)
+        return SubscriptionConfirmResponse(
+            payment_id=sub_payment.id,
+            payment_status=sub_payment.status,
+            plan_code=sub.plan_code,
+            next_plan_code=sub.next_plan_code,
+            subscription_status=sub.status,
+            starts_at=sub.starts_at,
+            ends_at=sub.ends_at,
+            days_left=0,
+        )
+
     period_delta = timedelta(days=plan.billing_period_days)
     current_ends_at = _utc(sub.ends_at) if sub.ends_at is not None else None
     is_paid_active = (
@@ -446,27 +572,38 @@ def _activate_or_extend_subscription(
     )
 
     if is_paid_active and current_ends_at is not None:
+        current_plan = (
+            db.scalar(select(Plan).where(Plan.id == sub.plan_id))
+            if sub.plan_id is not None
+            else db.scalar(select(Plan).where(Plan.code == sub.plan_code))
+        )
         if sub.plan_code == plan.code:
-            # Early renewal on same plan extends from existing ends_at (not from today)
-            new_starts_at = sub.starts_at
-            new_ends_at = current_ends_at + period_delta
+            # Early renewal on same plan extends from existing ends_at
+            sub.ends_at = current_ends_at + period_delta
+            sub.next_plan_code = None
+        elif current_plan is not None and plan.price_paise < current_plan.price_paise:
+            # Downgrade rule: keep the current higher plan until ends_at and schedule new plan via next_plan_code
+            sub.next_plan_code = plan.code
         else:
-            # Mid-period plan upgrade rule: new plan starts immediately at `now` and remaining
-            # unexpired time from the previous paid period is added on top of the new period.
+            # Mid-period upgrade rule: new plan starts now and remaining unexpired time from
+            # the old paid period is added on top of the new period.
             remaining = current_ends_at - now
-            new_starts_at = now
-            new_ends_at = now + period_delta + remaining
+            sub.plan_id = plan.id
+            sub.plan_code = plan.code
+            sub.plan_name = plan.code
+            sub.next_plan_code = None
+            sub.starts_at = now
+            sub.ends_at = now + period_delta + remaining
     else:
-        # Starting fresh from TRIAL, EXPIRED, CANCELLED, or after ends_at
-        new_starts_at = now
-        new_ends_at = now + period_delta
+        # Starting fresh from TRIAL, EXPIRED, CANCELLED, or past ends_at
+        sub.plan_id = plan.id
+        sub.plan_code = plan.code
+        sub.plan_name = plan.code
+        sub.next_plan_code = None
+        sub.starts_at = now
+        sub.ends_at = now + period_delta
 
-    sub.plan_id = plan.id
-    sub.plan_code = plan.code
-    sub.plan_name = plan.code
     sub.status = SubscriptionStatus.ACTIVE
-    sub.starts_at = new_starts_at
-    sub.ends_at = new_ends_at
     sub.cancel_at_period_end = False
 
     db.add(
@@ -475,9 +612,10 @@ def _activate_or_extend_subscription(
             event_type="SUBSCRIPTION_PAID_ACTIVATED",
             payload_json={
                 "payment_id": str(sub_payment.id),
-                "plan_code": plan.code,
+                "plan_code": sub.plan_code,
+                "next_plan_code": sub.next_plan_code,
                 "amount_paise": sub_payment.amount_paise,
-                "ends_at": new_ends_at.isoformat(),
+                "ends_at": _utc(sub.ends_at).isoformat() if sub.ends_at else None,
             },
         )
     )
@@ -491,19 +629,25 @@ def _activate_or_extend_subscription(
         ip_address=ip_address,
         metadata={
             "payment_id": str(sub_payment.id),
-            "plan_code": plan.code,
-            "ends_at": new_ends_at.isoformat(),
+            "plan_code": sub.plan_code,
+            "next_plan_code": sub.next_plan_code,
+            "ends_at": _utc(sub.ends_at).isoformat() if sub.ends_at else None,
         },
     )
     db.commit()
     db.refresh(sub_payment)
     db.refresh(sub)
 
-    days_left = max(1, math.ceil((_utc(sub.ends_at) - now).total_seconds() / 86400)) if sub.ends_at else 0
+    days_left = (
+        max(1, math.ceil((_utc(sub.ends_at) - now).total_seconds() / 86400))
+        if sub.ends_at and _utc(sub.ends_at) > now
+        else 0
+    )
     return SubscriptionConfirmResponse(
         payment_id=sub_payment.id,
         payment_status=sub_payment.status,
         plan_code=sub.plan_code,
+        next_plan_code=sub.next_plan_code,
         subscription_status=sub.status,
         starts_at=sub.starts_at,
         ends_at=sub.ends_at,
@@ -618,11 +762,15 @@ def cancel_subscription(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found.")
 
     eff_status, _, _, _, _ = evaluate_subscription_state(db, sub, commit_if_changed=False)
-    if eff_status in (SubscriptionStatus.EXPIRED, SubscriptionStatus.CANCELLED):
+    if eff_status in (
+        SubscriptionStatus.EXPIRED,
+        SubscriptionStatus.CANCELLED,
+        SubscriptionStatus.SUSPENDED,
+    ):
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Subscription is already expired or cancelled.",
+            detail=f"Subscription cannot be cancelled in state {eff_status.value}.",
         )
 
     if not sub.cancel_at_period_end:
@@ -647,36 +795,40 @@ def cancel_subscription(
     return get_owner_subscription_detail(db, shop)
 
 
+def _to_admin_shop_response(db: Session, shop: Shop, sub: Optional[Subscription]) -> AdminShopResponse:
+    if sub:
+        eff_status, _, _, _, _ = evaluate_subscription_state(db, sub, commit_if_changed=False)
+        plan_code = sub.plan_code
+        ends_at = sub.ends_at
+    else:
+        eff_status = SubscriptionStatus.EXPIRED
+        plan_code = "NONE"
+        ends_at = None
+    devices_used, _ = get_shop_usage(db, shop.id)
+    return AdminShopResponse(
+        id=shop.id,
+        shop_code=shop.shop_code,
+        name=shop.name,
+        email=shop.email,
+        mobile=shop.mobile,
+        is_active=shop.is_active,
+        owner_id=shop.owner_id,
+        device_count=devices_used,
+        plan_code=plan_code,
+        subscription_status=eff_status,
+        subscription_ends_at=ends_at,
+        created_at=shop.created_at,
+    )
+
+
 def admin_list_shops(db: Session) -> list[AdminShopResponse]:
     shops = db.scalars(select(Shop).order_by(Shop.created_at.desc())).all()
-    results: list[AdminShopResponse] = []
-    for shop in shops:
-        sub = db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
-        if sub:
-            eff_status, _, _, _, _ = evaluate_subscription_state(db, sub, commit_if_changed=False)
-            plan_code = sub.plan_code
-            ends_at = sub.ends_at
-        else:
-            eff_status = SubscriptionStatus.EXPIRED
-            plan_code = "NONE"
-            ends_at = None
-        devices_used, _ = get_shop_usage(db, shop.id)
-        results.append(
-            AdminShopResponse(
-                id=shop.id,
-                shop_code=shop.shop_code,
-                name=shop.name,
-                email=shop.email,
-                mobile=shop.mobile,
-                is_active=shop.is_active,
-                owner_id=shop.owner_id,
-                device_count=devices_used,
-                plan_code=plan_code,
-                subscription_status=eff_status,
-                subscription_ends_at=ends_at,
-                created_at=shop.created_at,
-            )
+    results = [
+        _to_admin_shop_response(
+            db, shop, db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
         )
+        for shop in shops
+    ]
     db.commit()
     return results
 
@@ -699,6 +851,7 @@ def admin_list_subscriptions(db: Session) -> list[AdminSubscriptionResponse]:
                 shop_code=shop.shop_code,
                 shop_name=shop.name,
                 plan_code=sub.plan_code,
+                next_plan_code=sub.next_plan_code,
                 status=eff_status,
                 starts_at=sub.starts_at,
                 ends_at=sub.ends_at,
@@ -709,6 +862,99 @@ def admin_list_subscriptions(db: Session) -> list[AdminSubscriptionResponse]:
         )
     db.commit()
     return results
+
+
+def admin_suspend_shop(
+    db: Session,
+    *,
+    admin: User,
+    shop_id: uuid.UUID,
+    reason: str,
+    ip_address: Optional[str] = None,
+) -> AdminShopResponse:
+    shop = db.scalar(select(Shop).where(Shop.id == shop_id).with_for_update())
+    if not shop:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found.")
+
+    sub = db.scalar(
+        select(Subscription).where(Subscription.shop_id == shop_id).with_for_update()
+    )
+    cleaned_reason = reason.strip()
+    shop.is_active = False
+    if sub:
+        sub.status = SubscriptionStatus.SUSPENDED
+        db.add(
+            SubscriptionEvent(
+                subscription_id=sub.id,
+                event_type="ADMIN_SHOP_SUSPENDED",
+                payload_json={"reason": cleaned_reason, "admin_id": str(admin.id)},
+            )
+        )
+
+    record_audit(
+        db,
+        action="ADMIN_SHOP_SUSPEND",
+        resource_type="shop",
+        resource_id=str(shop.id),
+        user_id=admin.id,
+        shop_id=shop.id,
+        ip_address=ip_address,
+        metadata={"reason": cleaned_reason},
+    )
+    db.commit()
+    db.refresh(shop)
+    if sub:
+        db.refresh(sub)
+    return _to_admin_shop_response(db, shop, sub)
+
+
+def admin_unsuspend_shop(
+    db: Session,
+    *,
+    admin: User,
+    shop_id: uuid.UUID,
+    reason: str,
+    ip_address: Optional[str] = None,
+) -> AdminShopResponse:
+    shop = db.scalar(select(Shop).where(Shop.id == shop_id).with_for_update())
+    if not shop:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found.")
+
+    sub = db.scalar(
+        select(Subscription).where(Subscription.shop_id == shop_id).with_for_update()
+    )
+    cleaned_reason = reason.strip()
+    shop.is_active = True
+    if sub and sub.status == SubscriptionStatus.SUSPENDED:
+        sub.status = (
+            SubscriptionStatus.TRIAL
+            if sub.plan_code == "FREE_TRIAL"
+            else SubscriptionStatus.ACTIVE
+        )
+        evaluate_subscription_state(db, sub, commit_if_changed=False)
+        db.add(
+            SubscriptionEvent(
+                subscription_id=sub.id,
+                event_type="ADMIN_SHOP_UNSUSPENDED",
+                payload_json={"reason": cleaned_reason, "admin_id": str(admin.id)},
+            )
+        )
+
+    record_audit(
+        db,
+        action="ADMIN_SHOP_UNSUSPEND",
+        resource_type="shop",
+        resource_id=str(shop.id),
+        user_id=admin.id,
+        shop_id=shop.id,
+        ip_address=ip_address,
+        metadata={"reason": cleaned_reason},
+    )
+    db.commit()
+    db.refresh(shop)
+    if sub:
+        db.refresh(sub)
+    return _to_admin_shop_response(db, shop, sub)
 
 
 def admin_extend_subscription(
@@ -730,11 +976,21 @@ def admin_extend_subscription(
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found.")
 
+    if sub.status == SubscriptionStatus.SUSPENDED:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Suspended subscriptions cannot be extended; unsuspend the shop first.",
+        )
+
     now = datetime.now(timezone.utc)
     base_end = _utc(sub.ends_at) if sub.ends_at and _utc(sub.ends_at) > now else now
     new_end = base_end + timedelta(days=days)
     sub.ends_at = new_end
-    if sub.status in (SubscriptionStatus.EXPIRED, SubscriptionStatus.PAST_DUE):
+    sub.cancel_at_period_end = False
+
+    if sub.status == SubscriptionStatus.CANCELLED:
+        sub.status = SubscriptionStatus.ACTIVE
+    elif sub.status in (SubscriptionStatus.EXPIRED, SubscriptionStatus.PAST_DUE):
         sub.status = (
             SubscriptionStatus.TRIAL
             if sub.plan_code == "FREE_TRIAL"
@@ -774,6 +1030,7 @@ def admin_extend_subscription(
         shop_code=shop.shop_code,
         shop_name=shop.name,
         plan_code=sub.plan_code,
+        next_plan_code=sub.next_plan_code,
         status=sub.status,
         starts_at=sub.starts_at,
         ends_at=sub.ends_at,

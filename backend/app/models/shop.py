@@ -110,6 +110,7 @@ class Subscription(Base, TimestampMixin):
     plan_code: Mapped[str] = mapped_column(
         String(32), default="FREE_TRIAL", server_default="FREE_TRIAL", nullable=False
     )
+    next_plan_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     plan_name: Mapped[str] = mapped_column(String(64), default="FREE_TRIAL", nullable=False)
     status: Mapped[SubscriptionStatus] = mapped_column(
         Enum(SubscriptionStatus, native_enum=False, length=32),

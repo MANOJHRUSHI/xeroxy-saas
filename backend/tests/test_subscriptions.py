@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import uuid
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 import io
@@ -15,11 +16,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 from app.models.audit import AuditLog
 from app.models.billing import Plan, SubscriptionPayment
-from app.models.enums import SubscriptionPaymentStatus, SubscriptionStatus
+from app.models.enums import JobStatus, SubscriptionPaymentStatus, SubscriptionStatus
 from app.models.job import PrintJob
 from app.models.shop import Subscription
 from app.scripts.create_admin import bootstrap_admin
 from app.scripts.expire_subscriptions import expire_due_subscriptions
+from app.services.subscription_service import enforce_device_limit, enforce_monthly_job_limit, get_shop_usage
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -442,3 +444,398 @@ def test_admin_endpoints_rbac_extend_plan_update_and_audit_logs(
         plan_audit = db.scalar(select(AuditLog).where(AuditLog.action == "ADMIN_PLAN_UPDATE"))
         assert ext_audit is not None
         assert plan_audit is not None
+
+
+def test_checkout_price_change_cancels_old_order_and_creates_new(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=6)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    admin_headers = _login_admin(client, db_session_factory)
+
+    co1 = client.post("/owner/subscription/checkout", headers=owner_headers, json={"plan_code": "BASIC"}).json()
+    assert co1["amount_paise"] == 29900
+
+    # Admin updates BASIC plan price -> old unpaid CREATED order must be CANCELLED on next checkout
+    assert (
+        client.patch(
+            "/admin/plans/BASIC",
+            headers=admin_headers,
+            json={"price_paise": 34900},
+        ).status_code
+        == 200
+    )
+
+    co2 = client.post("/owner/subscription/checkout", headers=owner_headers, json={"plan_code": "BASIC"})
+    assert co2.status_code == 200, co2.text
+    c2 = co2.json()
+    assert c2["payment_id"] != co1["payment_id"]
+    assert c2["provider_order_id"] != co1["provider_order_id"]
+    assert c2["amount_paise"] == 34900
+    assert c2["status"] == SubscriptionPaymentStatus.CREATED.value
+
+    with db_session_factory() as db:
+        old_row = db.scalar(select(SubscriptionPayment).where(SubscriptionPayment.id == uuid.UUID(co1["payment_id"])))
+        assert old_row is not None
+        assert old_row.status == SubscriptionPaymentStatus.CANCELLED
+
+    # Same price again -> reuses order #2
+    co3 = client.post("/owner/subscription/checkout", headers=owner_headers, json={"plan_code": "BASIC"}).json()
+    assert co3["payment_id"] == c2["payment_id"]
+
+
+def test_monthly_job_limit_ist_timezone_and_excludes_rejected_cancelled_expired(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SHOP_TIMEZONE", "Asia/Kolkata")
+    get_settings.cache_clear()
+
+    shop = _register_shop(client, idx=7)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    admin_headers = _login_admin(client, db_session_factory)
+    cust = _register_customer(client, idx=2)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    # Subscribe to BASIC and set monthly cap = 1
+    co = client.post("/owner/subscription/checkout", headers=owner_headers, json={"plan_code": "BASIC"}).json()
+    assert (
+        client.post(
+            "/owner/subscription/demo-confirm",
+            headers=owner_headers,
+            json={"payment_id": co["payment_id"]},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            "/admin/plans/BASIC",
+            headers=admin_headers,
+            json={"max_jobs_per_month": 1},
+        ).status_code
+        == 200
+    )
+
+    # Job 1 created -> hits cap=1. Cancel Job 1 -> cancelled job MUST NOT count, so Job 2 succeeds!
+    j1 = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("cancel_me.pdf", _make_pdf_bytes(1), "application/pdf")},
+    )
+    assert j1.status_code == 201
+    assert client.post(f"/customer/jobs/{j1.json()['id']}/cancel", headers=cust_headers).status_code == 200
+
+    j2 = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("reject_me.pdf", _make_pdf_bytes(1), "application/pdf")},
+    )
+    assert j2.status_code == 201
+    assert (
+        client.patch(
+            f"/owner/jobs/{j2.json()['id']}/status",
+            headers=owner_headers,
+            json={"status": "REJECTED"},
+        ).status_code
+        == 200
+    )
+
+    # IST timezone month boundary check:
+    # Job created at 2026-12-31 23:30 IST (18:00 UTC) and 2026-12-01 00:30 IST (2026-11-30 19:00 UTC)
+    # both belong to December 2026 in Asia/Kolkata; REJECTED/CANCELLED/EXPIRED are excluded.
+    ist = ZoneInfo("Asia/Kolkata")
+    dec_last_night_ist = datetime(2026, 12, 31, 23, 30, 0, tzinfo=ist)
+    dec_first_early_ist = datetime(2026, 12, 1, 0, 30, 0, tzinfo=ist)
+    jan_next_early_ist = datetime(2027, 1, 1, 0, 15, 0, tzinfo=ist)
+
+    with db_session_factory() as db:
+        # Clear any existing jobs or test directly with explicit month rows in Dec 2026 IST
+        job_a = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(j1.json()["id"])))
+        job_b = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(j2.json()["id"])))
+        assert job_a is not None and job_b is not None
+        job_a.created_at = dec_first_early_ist.astimezone(timezone.utc)  # CANCELLED in Dec IST
+        job_b.created_at = dec_last_night_ist.astimezone(timezone.utc)  # REJECTED in Dec IST
+
+        # Add an active job at Dec 31 11:30 PM IST -> counts in Dec IST, does NOT count in Jan IST
+        active_ist_job = PrintJob(
+            job_code="JOB-ISTDEC",
+            shop_id=uuid.UUID(shop["shop_id"]),
+            customer_id=job_a.customer_id,
+            status=JobStatus.PENDING,
+            total_amount=job_a.total_amount,
+            currency="INR",
+            created_at=dec_last_night_ist.astimezone(timezone.utc),
+        )
+        early_ist_job = PrintJob(
+            job_code="JOB-ISTEARLY",
+            shop_id=uuid.UUID(shop["shop_id"]),
+            customer_id=job_a.customer_id,
+            status=JobStatus.PENDING,
+            total_amount=job_a.total_amount,
+            currency="INR",
+            created_at=dec_first_early_ist.astimezone(timezone.utc),
+        )
+        expired_ist_job = PrintJob(
+            job_code="JOB-ISTEXP",
+            shop_id=uuid.UUID(shop["shop_id"]),
+            customer_id=job_a.customer_id,
+            status=JobStatus.EXPIRED,
+            total_amount=job_a.total_amount,
+            currency="INR",
+            created_at=dec_last_night_ist.astimezone(timezone.utc),
+        )
+        db.add_all([active_ist_job, early_ist_job, expired_ist_job])
+        db.commit()
+
+        _, dec_count = get_shop_usage(db, uuid.UUID(shop["shop_id"]), now=dec_last_night_ist)
+        _, jan_count = get_shop_usage(db, uuid.UUID(shop["shop_id"]), now=jan_next_early_ist)
+        assert dec_count == 2  # active_ist_job + early_ist_job; CANCELLED/REJECTED/EXPIRED excluded
+        assert jan_count == 0
+
+
+def test_suspended_shop_payment_stays_suspended_unsuspend_and_cancel_extend(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop_a = _register_shop(client, idx=8)
+    shop_b = _register_shop(client, idx=9)
+    headers_a = {"Authorization": f"Bearer {shop_a['access_token']}"}
+    headers_b = {"Authorization": f"Bearer {shop_b['access_token']}"}
+    admin_headers = _login_admin(client, db_session_factory)
+
+    # Owner cannot suspend (403); reason required (422)
+    assert (
+        client.patch(
+            f"/admin/shops/{shop_a['shop_id']}/suspend",
+            headers=headers_a,
+            json={"reason": "abuse"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.patch(
+            f"/admin/shops/{shop_a['shop_id']}/suspend",
+            headers=admin_headers,
+            json={},
+        ).status_code
+        == 422
+    )
+
+    # Admin suspends Shop A
+    susp = client.patch(
+        f"/admin/shops/{shop_a['shop_id']}/suspend",
+        headers=admin_headers,
+        json={"reason": "Chargeback investigation"},
+    )
+    assert susp.status_code == 200, susp.text
+    assert susp.json()["is_active"] is False
+    assert susp.json()["subscription_status"] == SubscriptionStatus.SUSPENDED.value
+
+    # Active endpoints blocked; owner subscription shows SUSPENDED + "contact support"
+    assert client.get("/owner/pricing", headers=headers_a).status_code == 403
+    sub_view = client.get("/owner/subscription", headers=headers_a)
+    assert sub_view.status_code == 200
+    assert sub_view.json()["status"] == SubscriptionStatus.SUSPENDED.value
+    assert "contact support" in (sub_view.json()["warning"] or "").lower()
+
+    # Checkout + demo-confirm succeeds in storing PAID payment, BUT subscription STAYS SUSPENDED!
+    co = client.post("/owner/subscription/checkout", headers=headers_a, json={"plan_code": "BASIC"}).json()
+    conf = client.post(
+        "/owner/subscription/demo-confirm",
+        headers=headers_a,
+        json={"payment_id": co["payment_id"]},
+    )
+    assert conf.status_code == 200, conf.text
+    assert conf.json()["payment_status"] == SubscriptionPaymentStatus.PAID.value
+    assert conf.json()["subscription_status"] == SubscriptionStatus.SUSPENDED.value
+    assert client.get("/owner/pricing", headers=headers_a).status_code == 403
+
+    # Admin extend is blocked for SUSPENDED shops (400)
+    assert (
+        client.patch(
+            f"/admin/subscriptions/{shop_a['shop_id']}/extend",
+            headers=admin_headers,
+            json={"days": 5, "reason": "Cannot extend suspended"},
+        ).status_code
+        == 400
+    )
+
+    # Admin unsuspends Shop A -> shop works again + audit logged
+    unsusp = client.patch(
+        f"/admin/shops/{shop_a['shop_id']}/unsuspend",
+        headers=admin_headers,
+        json={"reason": "Verification cleared"},
+    )
+    assert unsusp.status_code == 200
+    assert unsusp.json()["is_active"] is True
+    assert client.get("/owner/pricing", headers=headers_a).status_code == 200
+
+    # Admin extend handles CANCELLED subscription sensibly -> sets ACTIVE for extra days
+    with db_session_factory() as db:
+        sub_b = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop_b["shop_id"])))
+        assert sub_b is not None
+        sub_b.status = SubscriptionStatus.CANCELLED
+        sub_b.cancel_at_period_end = True
+        sub_b.ends_at = datetime.now(timezone.utc) - timedelta(days=1)
+        db.commit()
+
+    ext_cancelled = client.patch(
+        f"/admin/subscriptions/{shop_b['shop_id']}/extend",
+        headers=admin_headers,
+        json={"days": 7, "reason": "Reactivating cancelled shop"},
+    )
+    assert ext_cancelled.status_code == 200
+    assert ext_cancelled.json()["status"] == SubscriptionStatus.ACTIVE.value
+    assert ext_cancelled.json()["cancel_at_period_end"] is False
+    assert client.get("/owner/pricing", headers=headers_b).status_code == 200
+
+
+def test_limit_races_lock_shop_row_with_for_update(
+    db_session_factory: sessionmaker[Session],
+    client: TestClient,
+) -> None:
+    """
+    Verify device and monthly-job limit checks acquire a Shop row lock via .with_for_update().
+    Note: SQLite does not support real row locks; this verifies the SQLAlchemy lock query path used for Postgres.
+    """
+    shop = _register_shop(client, idx=10)
+    shop_id = uuid.UUID(shop["shop_id"])
+
+    with db_session_factory() as db:
+        executed_sql: list[str] = []
+        orig_scalar = db.scalar
+
+        def spy_scalar(stmt, *args, **kwargs):
+            executed_sql.append(str(stmt.compile(dialect=db.bind.dialect)))
+            return orig_scalar(stmt, *args, **kwargs)
+
+        # Verify FOR UPDATE compilation path cleanly using a Postgres dialect spy while executing SQLite
+        from sqlalchemy.dialects import postgresql
+
+        pg_statements: list[str] = []
+
+        def spy_pg_scalar(stmt, *args, **kwargs):
+            pg_statements.append(str(stmt.compile(dialect=postgresql.dialect())))
+            return orig_scalar(stmt, *args, **kwargs)
+
+        db.scalar = spy_pg_scalar  # type: ignore[method-assign]
+        enforce_device_limit(db, shop_id)
+        enforce_monthly_job_limit(db, shop_id)
+
+        assert sum("FROM shops" in s and "FOR UPDATE" in s for s in pg_statements) >= 2
+
+
+def test_downgrade_schedules_next_plan_and_activates_at_period_end_while_upgrade_starts_now(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=11)
+    headers = {"Authorization": f"Bearer {shop['access_token']}"}
+
+    # Subscribe to PRO (99900 paise, 5 devices)
+    co_pro = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "PRO"}).json()
+    conf_pro = client.post(
+        "/owner/subscription/demo-confirm",
+        headers=headers,
+        json={"payment_id": co_pro["payment_id"]},
+    )
+    assert conf_pro.status_code == 200
+    pro_ends_at = conf_pro.json()["ends_at"]
+
+    # Downgrade mid-period to BASIC (29900 < 99900):
+    # Keeps PRO active until pro_ends_at AND schedules next_plan_code="BASIC" (NO remaining days added!)
+    co_basic = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "BASIC"}).json()
+    conf_down = client.post(
+        "/owner/subscription/demo-confirm",
+        headers=headers,
+        json={"payment_id": co_basic["payment_id"]},
+    )
+    assert conf_down.status_code == 200
+    assert conf_down.json()["plan_code"] == "PRO"
+    assert conf_down.json()["ends_at"] == pro_ends_at
+
+    sub_view = client.get("/owner/subscription", headers=headers).json()
+    assert sub_view["plan_code"] == "PRO"
+    assert sub_view["next_plan_code"] == "BASIC"
+    assert sub_view["max_devices"] == 5
+
+    # Advance past PRO ends_at -> lazy transition activates scheduled BASIC plan for 30 days
+    with db_session_factory() as db:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        assert sub is not None
+        sub.ends_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        db.commit()
+
+    sub_after = client.get("/owner/subscription", headers=headers).json()
+    assert sub_after["plan_code"] == "BASIC"
+    assert sub_after["next_plan_code"] is None
+    assert sub_after["status"] == SubscriptionStatus.ACTIVE.value
+    assert sub_after["max_devices"] == 1
+
+    # Upgrade mid-period from BASIC (~15 days left) to PRO -> starts PRO now with ~45 days left
+    with db_session_factory() as db:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        assert sub is not None
+        sub.ends_at = datetime.now(timezone.utc) + timedelta(days=15)
+        db.commit()
+
+    co_up = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "PRO"}).json()
+    conf_up = client.post(
+        "/owner/subscription/demo-confirm",
+        headers=headers,
+        json={"payment_id": co_up["payment_id"]},
+    )
+    assert conf_up.status_code == 200
+    assert conf_up.json()["plan_code"] == "PRO"
+    assert 44 <= conf_up.json()["days_left"] <= 46
+
+
+def test_staff_forbidden_on_subscription_billing_endpoints(client: TestClient) -> None:
+    shop = _register_shop(client, idx=12)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    staff_res = client.post(
+        "/owner/staff",
+        headers=owner_headers,
+        json={
+            "full_name": "Sub Staff",
+            "email": "substaff12@example.com",
+            "mobile": "9111117712",
+            "password": "StaffPassword123!",
+        },
+    )
+    assert staff_res.status_code == 201
+    staff_token = client.post(
+        "/auth/login",
+        json={"email": "substaff12@example.com", "password": "StaffPassword123!"},
+    ).json()["access_token"]
+    staff_headers = {"Authorization": f"Bearer {staff_token}"}
+
+    assert (
+        client.post(
+            "/owner/subscription/checkout",
+            headers=staff_headers,
+            json={"plan_code": "BASIC"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/owner/subscription/demo-confirm",
+            headers=staff_headers,
+            json={"provider_order_id": "demo_order_x"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/owner/subscription/verify",
+            headers=staff_headers,
+            json={"provider_order_id": "demo_order_x"},
+        ).status_code
+        == 403
+    )
+    assert client.post("/owner/subscription/cancel", headers=staff_headers).status_code == 403

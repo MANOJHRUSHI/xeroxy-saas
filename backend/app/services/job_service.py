@@ -292,6 +292,7 @@ def create_customer_print_job(
     notes: Optional[str],
     ip_address: Optional[str] = None,
 ) -> PrintJobResponse:
+    enforce_monthly_job_limit(db, shop.id)
     normalized_range = (page_range or "ALL").strip() or "ALL"
 
     total_amount, selected_pages = calculate_job_price(
