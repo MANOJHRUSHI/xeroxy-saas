@@ -18,10 +18,16 @@ from app.models.audit import AuditLog
 from app.models.billing import Plan, SubscriptionPayment
 from app.models.enums import JobStatus, SubscriptionPaymentStatus, SubscriptionStatus
 from app.models.job import PrintJob
-from app.models.shop import Subscription
+from app.models.shop import Shop, Subscription
+from app.models.user import User
 from app.scripts.create_admin import bootstrap_admin
 from app.scripts.expire_subscriptions import expire_due_subscriptions
-from app.services.subscription_service import enforce_device_limit, enforce_monthly_job_limit, get_shop_usage
+from app.services.subscription_service import (
+    _activate_or_extend_subscription,
+    enforce_device_limit,
+    enforce_monthly_job_limit,
+    get_shop_usage,
+)
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -642,16 +648,67 @@ def test_suspended_shop_payment_stays_suspended_unsuspend_and_cancel_extend(
     assert sub_view.json()["status"] == SubscriptionStatus.SUSPENDED.value
     assert "contact support" in (sub_view.json()["warning"] or "").lower()
 
-    # Checkout + demo-confirm succeeds in storing PAID payment, BUT subscription STAYS SUSPENDED!
-    co = client.post("/owner/subscription/checkout", headers=headers_a, json={"plan_code": "BASIC"}).json()
-    conf = client.post(
+    # Checkout and demo-confirm are BOTH blocked with 403 "Your shop is suspended, contact support"
+    # and NO SubscriptionPayment row is created.
+    co_blocked = client.post("/owner/subscription/checkout", headers=headers_a, json={"plan_code": "BASIC"})
+    assert co_blocked.status_code == 403
+    assert "suspended, contact support" in co_blocked.json()["detail"].lower()
+    with db_session_factory() as db:
+        assert (
+            db.scalars(
+                select(SubscriptionPayment).where(
+                    SubscriptionPayment.shop_id == uuid.UUID(shop_a["shop_id"])
+                )
+            ).all()
+            == []
+        )
+
+    dc_blocked = client.post(
         "/owner/subscription/demo-confirm",
         headers=headers_a,
-        json={"payment_id": co["payment_id"]},
+        json={"provider_order_id": "demo_order_nonexistent"},
     )
-    assert conf.status_code == 200, conf.text
-    assert conf.json()["payment_status"] == SubscriptionPaymentStatus.PAID.value
-    assert conf.json()["subscription_status"] == SubscriptionStatus.SUSPENDED.value
+    assert dc_blocked.status_code == 403
+    assert "suspended, contact support" in dc_blocked.json()["detail"].lower()
+
+    # Race path: if a SubscriptionPayment existed before suspension and is confirmed via internal race,
+    # payment is marked PAID with needs_refund=True, subscription stays SUSPENDED, and GET /admin/subscriptions flags it.
+    with db_session_factory() as db:
+        basic_plan = db.scalar(select(Plan).where(Plan.code == "BASIC"))
+        sub_a = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop_a["shop_id"])))
+        owner_a = db.scalar(select(User).where(User.email == "subowner8@example.com"))
+        assert basic_plan is not None and sub_a is not None and owner_a is not None
+        race_pay = SubscriptionPayment(
+            shop_id=uuid.UUID(shop_a["shop_id"]),
+            plan_id=basic_plan.id,
+            plan_code="BASIC",
+            amount_paise=basic_plan.price_paise,
+            currency="INR",
+            provider="demo",
+            provider_order_id="demo_order_race_suspend",
+            status=SubscriptionPaymentStatus.CREATED,
+            billing_period_days=basic_plan.billing_period_days,
+        )
+        db.add(race_pay)
+        db.commit()
+        res_race = _activate_or_extend_subscription(
+            db,
+            sub_payment=race_pay,
+            sub=sub_a,
+            plan=basic_plan,
+            provider_payment_id="demo_pay_race_suspend",
+            owner=owner_a,
+            ip_address=None,
+            audit_action="SUBSCRIPTION_RACE_CONFIRM",
+        )
+        assert res_race.payment_status == SubscriptionPaymentStatus.PAID
+        assert res_race.subscription_status == SubscriptionStatus.SUSPENDED
+        db.refresh(race_pay)
+        assert race_pay.needs_refund is True
+
+    admin_subs = client.get("/admin/subscriptions", headers=admin_headers).json()
+    shop_a_sub = next(s for s in admin_subs if s["shop_id"] == shop_a["shop_id"])
+    assert shop_a_sub["needs_refund"] is True
     assert client.get("/owner/pricing", headers=headers_a).status_code == 403
 
     # Admin extend is blocked for SUSPENDED shops (400)
@@ -839,3 +896,192 @@ def test_staff_forbidden_on_subscription_billing_endpoints(client: TestClient) -
         == 403
     )
     assert client.post("/owner/subscription/cancel", headers=staff_headers).status_code == 403
+    assert client.post("/owner/subscription/cancel-downgrade", headers=staff_headers).status_code == 403
+
+
+def test_unsuspend_restores_previous_is_active_and_notes_other_inactivity(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=13)
+    admin_headers = _login_admin(client, db_session_factory)
+
+    # Shop was already inactive before suspension
+    with db_session_factory() as db:
+        row = db.scalar(select(Shop).where(Shop.id == uuid.UUID(shop["shop_id"])))
+        assert row is not None
+        row.is_active = False
+        db.commit()
+
+    susp = client.patch(
+        f"/admin/shops/{shop['shop_id']}/suspend",
+        headers=admin_headers,
+        json={"reason": "Fraud alert"},
+    )
+    assert susp.status_code == 200
+    with db_session_factory() as db:
+        row = db.scalar(select(Shop).where(Shop.id == uuid.UUID(shop["shop_id"])))
+        assert row is not None
+        assert row.previous_is_active is False
+        assert row.suspended_reason == "Fraud alert"
+
+    unsusp = client.patch(
+        f"/admin/shops/{shop['shop_id']}/unsuspend",
+        headers=admin_headers,
+        json={"reason": "Cleared"},
+    )
+    assert unsusp.status_code == 200, unsusp.text
+    data = unsusp.json()
+    assert data["is_active"] is False
+    assert "inactive" in (data.get("message") or "").lower()
+
+
+def test_scheduled_downgrade_on_time_late_40_days_and_expire_script_idempotent(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=14)
+    headers = {"Authorization": f"Bearer {shop['access_token']}"}
+
+    # Subscribe to PRO, schedule downgrade to BASIC
+    co_pro = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "PRO"}).json()
+    assert (
+        client.post(
+            "/owner/subscription/demo-confirm",
+            headers=headers,
+            json={"payment_id": co_pro["payment_id"]},
+        ).status_code
+        == 200
+    )
+    co_basic = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "BASIC"}).json()
+    assert (
+        client.post(
+            "/owner/subscription/demo-confirm",
+            headers=headers,
+            json={"payment_id": co_basic["payment_id"]},
+        ).status_code
+        == 200
+    )
+
+    # Case A: Applied on time (2 hours after PRO ended) -> starts from old ends_at
+    with db_session_factory() as db:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        assert sub is not None
+        old_end = datetime.now(timezone.utc) - timedelta(hours=2)
+        sub.ends_at = old_end
+        db.commit()
+
+    sub_ontime = client.get("/owner/subscription", headers=headers).json()
+    assert sub_ontime["plan_code"] == "BASIC"
+    assert sub_ontime["status"] == SubscriptionStatus.ACTIVE.value
+    assert 29 <= sub_ontime["days_left"] <= 30
+
+    # Case B: Applied 40 days late via expire_subscriptions script -> starts from NOW instead of old_end (never in grace/EXPIRED!)
+    with db_session_factory() as db:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        assert sub is not None
+        sub.plan_code = "PRO"
+        sub.plan_name = "PRO"
+        sub.next_plan_code = "BASIC"
+        sub.status = SubscriptionStatus.ACTIVE
+        sub.ends_at = datetime.now(timezone.utc) - timedelta(days=40)
+        db.commit()
+
+        expire_due_subscriptions(db)
+        expire_due_subscriptions(db)  # safe to run twice
+
+        db.refresh(sub)
+        assert sub.plan_code == "BASIC"
+        assert sub.next_plan_code is None
+        assert sub.status == SubscriptionStatus.ACTIVE
+        ends_dt = sub.ends_at if sub.ends_at.tzinfo else sub.ends_at.replace(tzinfo=timezone.utc)
+        assert (ends_dt - datetime.now(timezone.utc)).days >= 28
+
+
+def test_same_plan_renew_keeps_downgrade_cancel_downgrade_unpaid_jobs_and_devices_over_limit(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=15)
+    headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    cust = _register_customer(client, idx=3)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    # Subscribe to PRO (max_devices=5)
+    co_pro = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "PRO"}).json()
+    assert (
+        client.post(
+            "/owner/subscription/demo-confirm",
+            headers=headers,
+            json={"payment_id": co_pro["payment_id"]},
+        ).status_code
+        == 200
+    )
+
+    # Create 2 devices on PRO
+    assert client.post("/owner/devices", headers=headers, json={"name": "PC A"}).status_code == 201
+    assert client.post("/owner/devices", headers=headers, json={"name": "PC B"}).status_code == 201
+
+    # Schedule downgrade to BASIC (max_devices=1)
+    co_basic = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "BASIC"}).json()
+    assert (
+        client.post(
+            "/owner/subscription/demo-confirm",
+            headers=headers,
+            json={"payment_id": co_basic["payment_id"]},
+        ).status_code
+        == 200
+    )
+
+    # Early same-plan renew on PRO MUST keep pending downgrade to BASIC
+    co_renew = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "PRO"}).json()
+    conf_renew = client.post(
+        "/owner/subscription/demo-confirm",
+        headers=headers,
+        json={"payment_id": co_renew["payment_id"]},
+    )
+    assert conf_renew.status_code == 200
+    assert conf_renew.json()["next_plan_code"] == "BASIC"
+
+    # Owner cancels the pending downgrade via POST /owner/subscription/cancel-downgrade
+    cd_res = client.post("/owner/subscription/cancel-downgrade", headers=headers)
+    assert cd_res.status_code == 200
+    assert cd_res.json()["next_plan_code"] is None
+
+    # Re-schedule downgrade and let period expire -> BASIC active (max_devices=1) while 2 devices still exist!
+    co_basic2 = client.post("/owner/subscription/checkout", headers=headers, json={"plan_code": "BASIC"}).json()
+    assert (
+        client.post(
+            "/owner/subscription/demo-confirm",
+            headers=headers,
+            json={"payment_id": co_basic2["payment_id"]},
+        ).status_code
+        == 200
+    )
+    with db_session_factory() as db:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        assert sub is not None
+        sub.ends_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        db.commit()
+
+    sub_over = client.get("/owner/subscription", headers=headers).json()
+    assert sub_over["plan_code"] == "BASIC"
+    assert sub_over["devices_used"] == 2
+    assert sub_over["max_devices"] == 1
+    assert sub_over["devices_over_limit"] is True
+    assert client.post("/owner/devices", headers=headers, json={"name": "PC C"}).status_code == 403
+
+    # Unpaid PAYMENT_PENDING jobs do NOT count in monthly quota
+    with db_session_factory() as db:
+        unpaid_pp = PrintJob(
+            job_code="JOB-PAYPEND",
+            shop_id=uuid.UUID(shop["shop_id"]),
+            customer_id=uuid.UUID(cust["user"]["id"]) if "user" in cust else None,
+            status=JobStatus.PAYMENT_PENDING,
+            total_amount=0,
+            currency="INR",
+        )
+        db.add(unpaid_pp)
+        db.commit()
+        _, monthly_count = get_shop_usage(db, uuid.UUID(shop["shop_id"]))
+        assert monthly_count == 0

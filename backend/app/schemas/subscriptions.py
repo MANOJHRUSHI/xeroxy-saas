@@ -39,6 +39,7 @@ class SubscriptionDetailResponse(BaseModel):
     warning: Optional[str] = None
     devices_used: int = 0
     max_devices: int = 0
+    devices_over_limit: bool = False
     jobs_used_this_month: int = 0
     max_jobs_per_month: Optional[int] = None
     usage_period: str = "UTC_MONTH"
@@ -92,6 +93,8 @@ class AdminShopResponse(BaseModel):
     email: str
     mobile: str
     is_active: bool
+    suspended_reason: Optional[str] = None
+    message: Optional[str] = None
     owner_id: uuid.UUID
     device_count: int
     plan_code: str
@@ -113,6 +116,7 @@ class AdminSubscriptionResponse(BaseModel):
     cancel_at_period_end: bool
     days_left: int
     in_grace: bool
+    needs_refund: bool = False
 
 
 class AdminExtendSubscriptionRequest(BaseModel):

@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any, Dict, Optional
 import uuid
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, JSON, Numeric, String, Text, Uuid, func, true
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, JSON, Numeric, String, Text, Uuid, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -59,6 +59,7 @@ class SubscriptionPayment(Base, TimestampMixin):
         nullable=False,
     )
     billing_period_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    needs_refund: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     plan = relationship("Plan")

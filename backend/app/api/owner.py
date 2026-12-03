@@ -46,6 +46,7 @@ from app.services.job_service import (
 from app.services.payment_service import list_shop_payments, mark_cash_refund_returned, mark_job_cash_paid
 from app.services.qr_service import build_shop_customer_url
 from app.services.subscription_service import (
+    cancel_scheduled_downgrade,
     cancel_subscription,
     checkout_subscription,
     confirm_demo_subscription_payment,
@@ -225,6 +226,21 @@ def post_subscription_cancel(
     db: Session = Depends(get_db),
 ) -> SubscriptionDetailResponse:
     return cancel_subscription(
+        db,
+        owner=current_user,
+        shop=shop,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/subscription/cancel-downgrade", response_model=SubscriptionDetailResponse)
+def post_subscription_cancel_downgrade(
+    request: Request,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_current_shop),
+    db: Session = Depends(get_db),
+) -> SubscriptionDetailResponse:
+    return cancel_scheduled_downgrade(
         db,
         owner=current_user,
         shop=shop,

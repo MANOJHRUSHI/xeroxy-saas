@@ -34,6 +34,8 @@ class Shop(Base, TimestampMixin):
     email: Mapped[str] = mapped_column(String(255), nullable=False)
     address: Mapped[str] = mapped_column(Text, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    previous_is_active: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    suspended_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     supports_a3: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     supports_color: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     supports_duplex: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

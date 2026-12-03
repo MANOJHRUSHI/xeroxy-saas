@@ -196,7 +196,7 @@ def pair_agent_device(
     if not shop:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Associated shop not found.")
     ensure_shop_active(db, shop)
-    enforce_device_limit(db, shop.id)
+    enforce_device_limit(db, shop.id, exclude_device_id=device.id)
 
     raw_token = f"xry_dev_{secrets.token_urlsafe(32)}"
     device.token_hash = hash_token(raw_token)
