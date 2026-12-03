@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Callable, Optional
 import uuid
 
@@ -9,8 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.core.security import decode_token
 from app.db.session import get_db
-from app.models.enums import UserRole
-from app.models.shop import Shop, ShopStaff
+from app.models.enums import SubscriptionStatus, UserRole
+from app.models.shop import Shop, ShopStaff, Subscription
 from app.models.user import RevokedToken, User
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -101,4 +102,41 @@ def get_current_shop(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Associated shop not found.",
         )
+    return shop
+
+
+def get_active_shop(
+    shop: Shop = Depends(get_current_shop),
+    db: Session = Depends(get_db),
+) -> Shop:
+    """Enforce that the resolved shop is active and its subscription/trial has not expired."""
+    if not shop.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Shop is inactive. Please contact support.",
+        )
+
+    subscription = db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
+    if not subscription:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Shop subscription not found.",
+        )
+
+    if subscription.status in (SubscriptionStatus.SUSPENDED, SubscriptionStatus.CANCELLED):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Shop subscription is {subscription.status.value.lower()}. Please renew your plan.",
+        )
+
+    if subscription.ends_at is not None:
+        ends_at = subscription.ends_at
+        if ends_at.tzinfo is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        if ends_at <= datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your shop subscription or trial has expired. Please renew your plan.",
+            )
+
     return shop

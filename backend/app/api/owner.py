@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_shop, require_roles
+from app.api.deps import get_active_shop, get_current_shop, require_roles
+from app.core.rate_limit import get_client_ip, limiter
 from app.db.session import get_db
 from app.models.enums import UserRole
 from app.models.shop import QRCode, Shop, ShopPricing, ShopStaff, Subscription
@@ -55,7 +56,7 @@ def update_owner_shop(
     request: Request,
     payload: ShopUpdateRequest,
     current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> ShopDetailResponse:
     for field, value in payload.model_dump(exclude_unset=True).items():
@@ -68,7 +69,7 @@ def update_owner_shop(
         resource_id=str(shop.id),
         user_id=current_user.id,
         shop_id=shop.id,
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
     )
     db.commit()
     db.refresh(shop)
@@ -77,7 +78,7 @@ def update_owner_shop(
 
 @router.get("/pricing", response_model=PricingResponse)
 def get_shop_pricing(
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> ShopPricing:
     pricing = db.scalar(select(ShopPricing).where(ShopPricing.shop_id == shop.id))
@@ -91,7 +92,7 @@ def update_shop_pricing(
     request: Request,
     payload: PricingUpdateRequest,
     current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> ShopPricing:
     pricing = db.scalar(select(ShopPricing).where(ShopPricing.shop_id == shop.id))
@@ -109,7 +110,7 @@ def update_shop_pricing(
         resource_id=str(pricing.id),
         user_id=current_user.id,
         shop_id=shop.id,
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
     )
     db.commit()
     db.refresh(pricing)
@@ -118,7 +119,7 @@ def update_shop_pricing(
 
 @router.get("/qr", response_model=QRResponse)
 def get_shop_qr(
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> QRCode:
     qr = db.scalar(select(QRCode).where(QRCode.shop_id == shop.id))
@@ -141,7 +142,7 @@ def get_shop_subscription(
 @router.get("/staff", response_model=list[StaffResponse])
 def list_shop_staff(
     _: User = Depends(require_roles(UserRole.SHOP_OWNER)),
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> list[StaffResponse]:
     rows = db.execute(
@@ -165,11 +166,12 @@ def list_shop_staff(
 
 
 @router.post("/staff", response_model=StaffResponse, status_code=status.HTTP_201_CREATED)
+@limiter.limit("10/minute")
 def add_shop_staff(
     request: Request,
     payload: StaffCreateRequest,
     current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> StaffResponse:
     staff_link, staff_user = create_staff_account(
@@ -180,7 +182,7 @@ def add_shop_staff(
         email=payload.email,
         mobile=payload.mobile,
         password=payload.password,
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
     )
     return StaffResponse(
         staff_id=staff_link.id,
@@ -197,7 +199,7 @@ def add_shop_staff(
 def get_shop_staff_member(
     staff_id: uuid.UUID,
     _: User = Depends(require_roles(UserRole.SHOP_OWNER)),
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> StaffResponse:
     row = db.execute(
@@ -226,7 +228,7 @@ def get_shop_staff_member(
 def toggle_shop_staff(
     staff_id: uuid.UUID,
     current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
-    shop: Shop = Depends(get_current_shop),
+    shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> StaffResponse:
     staff_link = db.scalar(

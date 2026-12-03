@@ -1,4 +1,5 @@
 from email.message import EmailMessage
+import logging
 import smtplib
 from typing import Optional
 
@@ -7,6 +8,8 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.billing import EmailLog
+
+logger = logging.getLogger(__name__)
 
 
 def _send_via_http_api(
@@ -75,6 +78,7 @@ def send_email(
     """Send an email via SMTP/API in production or print the link in dev mode, logging every email to email_log."""
     settings = get_settings()
     rendered_body = body or (f"{subject}\n\n{link}" if link else subject)
+    error_message: Optional[str] = None
 
     if not settings.is_production:
         print(f"[DEV EMAIL] to={to_address} template={template} link={link or ''}")
@@ -106,13 +110,28 @@ def send_email(
                 delivery_status = "SENT"
             else:
                 delivery_status = "FAILED"
-        except Exception:
+                error_message = "No email transport configured (SMTP_HOST or EMAIL_API_URL is required in production)."
+                logger.error(
+                    "Email delivery failed for template=%s to=%s: %s",
+                    template,
+                    to_address,
+                    error_message,
+                )
+        except Exception as exc:
             delivery_status = "FAILED"
+            error_message = f"{type(exc).__name__}: {exc}"
+            logger.error(
+                "Email delivery failed for template=%s to=%s: %s",
+                template,
+                to_address,
+                error_message,
+            )
 
     log_entry = EmailLog(
         to_address=to_address,
         template=template,
         status=delivery_status,
+        error_message=error_message,
     )
     db.add(log_entry)
     if commit:

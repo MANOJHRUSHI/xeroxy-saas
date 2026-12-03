@@ -33,10 +33,12 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 7
     email_verify_token_expire_hours: int = 24
     password_reset_token_expire_minutes: int = 30
+    admin_email: str | None = None
     bootstrap_admin_password: str | None = None
 
     storage_dir: str = "./storage"
     rate_limit_enabled: bool = True
+    trusted_proxy_count: int = Field(default=0, ge=0)
 
     # Email service settings (SMTP or HTTP API)
     email_from: str = "no-reply@xeroxy.local"

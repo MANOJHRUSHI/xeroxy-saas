@@ -268,3 +268,61 @@ def test_rate_limiting_on_register_and_login(client: TestClient) -> None:
         json={"email": "missing@example.com", "password": "WrongPassword!"},
     )
     assert blocked_login.status_code == 429
+
+
+def test_rate_limiting_on_refresh_reset_verify_and_staff(client: TestClient) -> None:
+    # /auth/refresh allows 10/minute -> 11th request returns 429
+    for _ in range(10):
+        resp = client.post("/auth/refresh", json={"refresh_token": "invalid.token.value"})
+        assert resp.status_code == 401
+    assert client.post("/auth/refresh", json={"refresh_token": "invalid.token.value"}).status_code == 429
+
+    # /auth/reset-password allows 10/minute -> 11th request returns 429
+    for _ in range(10):
+        resp = client.post(
+            "/auth/reset-password",
+            json={"token": "invalid.token.value", "new_password": "NewPassword123!"},
+        )
+        assert resp.status_code == 400
+    assert (
+        client.post(
+            "/auth/reset-password",
+            json={"token": "invalid.token.value", "new_password": "NewPassword123!"},
+        ).status_code
+        == 429
+    )
+
+    # /auth/verify-email (POST & GET) allow 10/minute -> 11th request returns 429
+    for _ in range(10):
+        assert client.post("/auth/verify-email", json={"token": "bad.token"}).status_code == 400
+    assert client.post("/auth/verify-email", json={"token": "bad.token"}).status_code == 429
+
+    client.app.state.limiter._storage.reset()
+    for _ in range(10):
+        assert client.get("/auth/verify-email?token=bad.token").status_code == 400
+    assert client.get("/auth/verify-email?token=bad.token").status_code == 429
+
+    # /owner/staff allows 10/minute -> 11th request returns 429
+    shop_res = client.post(
+        "/auth/register-shop",
+        json={
+            "shop_name": "Staff Limit Shop",
+            "owner_name": "Staff Limit Owner",
+            "mobile": "9876500099",
+            "email": "stafflimitowner@example.com",
+            "address": "99 Limit Street, Pune",
+            "password": "OwnerPassword123!",
+        },
+    )
+    assert shop_res.status_code == 201
+    owner_headers = {"Authorization": f"Bearer {shop_res.json()['access_token']}"}
+    staff_payload = {
+        "full_name": "Staff Member",
+        "email": "dupstaff@example.com",
+        "mobile": "9876500100",
+        "password": "StaffPassword123!",
+    }
+    assert client.post("/owner/staff", headers=owner_headers, json=staff_payload).status_code == 201
+    for _ in range(9):
+        assert client.post("/owner/staff", headers=owner_headers, json=staff_payload).status_code == 409
+    assert client.post("/owner/staff", headers=owner_headers, json=staff_payload).status_code == 429

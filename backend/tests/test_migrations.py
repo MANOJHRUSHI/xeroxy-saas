@@ -91,6 +91,7 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "to_address",
             "template",
             "status",
+            "error_message",
             "created_at",
         }
 

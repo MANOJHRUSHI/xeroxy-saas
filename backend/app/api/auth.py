@@ -5,7 +5,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.api.deps import bearer_scheme, get_current_user
-from app.core.rate_limit import limiter
+from app.core.rate_limit import get_client_ip, limiter
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.auth import (
@@ -46,8 +46,7 @@ def register_customer_endpoint(
     payload: CustomerRegisterRequest,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
-    ip = request.client.host if request.client else None
-    return register_customer(db, payload, ip_address=ip)
+    return register_customer(db, payload, ip_address=get_client_ip(request))
 
 
 @router.post("/register-shop", response_model=ShopRegistrationResponse, status_code=status.HTTP_201_CREATED)
@@ -57,8 +56,7 @@ def register_shop_endpoint(
     payload: ShopRegisterRequest,
     db: Session = Depends(get_db),
 ) -> ShopRegistrationResponse:
-    ip = request.client.host if request.client else None
-    return register_shop_owner(db, payload, ip_address=ip)
+    return register_shop_owner(db, payload, ip_address=get_client_ip(request))
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -68,12 +66,13 @@ def login_endpoint(
     payload: LoginRequest,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
-    ip = request.client.host if request.client else None
-    return authenticate_user(db, payload.email, payload.password, ip_address=ip)
+    return authenticate_user(db, payload.email, payload.password, ip_address=get_client_ip(request))
 
 
 @router.post("/refresh", response_model=TokenResponse)
+@limiter.limit("10/minute")
 def refresh_endpoint(
+    request: Request,
     payload: RefreshRequest,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
@@ -93,18 +92,19 @@ def logout_endpoint(
         else None
     )
     refresh_token = payload.refresh_token if payload else None
-    ip = request.client.host if request.client else None
     logout_user(
         db,
         access_token=access_token,
         refresh_token=refresh_token,
-        ip_address=ip,
+        ip_address=get_client_ip(request),
     )
     return MessageResponse(message="Logged out successfully.")
 
 
 @router.post("/verify-email", response_model=MessageResponse)
+@limiter.limit("10/minute")
 def verify_email_post_endpoint(
+    request: Request,
     payload: VerifyEmailRequest,
     db: Session = Depends(get_db),
 ) -> MessageResponse:
@@ -113,7 +113,9 @@ def verify_email_post_endpoint(
 
 
 @router.get("/verify-email", response_model=MessageResponse)
+@limiter.limit("10/minute")
 def verify_email_get_endpoint(
+    request: Request,
     token: str = Query(...),
     db: Session = Depends(get_db),
 ) -> MessageResponse:
@@ -144,7 +146,9 @@ def forgot_password_endpoint(
 
 
 @router.post("/reset-password", response_model=MessageResponse)
+@limiter.limit("10/minute")
 def reset_password_endpoint(
+    request: Request,
     payload: ResetPasswordRequest,
     db: Session = Depends(get_db),
 ) -> MessageResponse:
