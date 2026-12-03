@@ -11,6 +11,7 @@ import { LoginPage } from './pages/LoginPage'
 import { MyJobsPage } from './pages/MyJobsPage'
 import { NewPrintJobPage } from './pages/NewPrintJobPage'
 import { NotFoundPage } from './pages/NotFoundPage'
+import { OwnerDashboardPage } from './pages/OwnerDashboardPage'
 import { PublicShopPage } from './pages/PublicShopPage'
 import { RegisterCustomerPage } from './pages/RegisterCustomerPage'
 import { RegisterShopOwnerPage } from './pages/RegisterShopOwnerPage'
@@ -94,7 +95,7 @@ export function AppRoutes() {
         path="/owner"
         element={
           <ProtectedRoute allowedRoles={['SHOP_OWNER', 'STAFF']}>
-            <RoleDashboardPage area="owner" />
+            <OwnerDashboardPage />
           </ProtectedRoute>
         }
       />

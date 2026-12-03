@@ -1,6 +1,8 @@
 import type { ColorMode, DuplexMode, PaperSize, PublicPricingResponse } from '../types/customer'
 
-export const MAX_UPLOAD_MB = 20
+const configuredUploadMb = Number(import.meta.env.VITE_MAX_UPLOAD_MB)
+export const MAX_UPLOAD_MB =
+  Number.isFinite(configuredUploadMb) && configuredUploadMb > 0 ? configuredUploadMb : 20
 export const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 export const MIN_COPIES = 1
 export const MAX_COPIES = 100

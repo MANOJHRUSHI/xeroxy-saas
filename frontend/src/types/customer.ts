@@ -19,7 +19,20 @@ export type JobStatus =
   | 'EXPIRED'
   | 'NEEDS_MANUAL_CHECK'
 
-export type PaymentStatus = 'PENDING' | 'SUCCESS' | 'FAILED' | 'REFUND_REQUESTED' | 'REFUNDED'
+export type PaymentStatus =
+  | 'PENDING'
+  | 'SUCCESS'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'REFUND_PENDING'
+
+export type RefundStatus =
+  | 'REQUESTED'
+  | 'CASH_REFUND_DUE'
+  | 'CASH_RETURNED'
+  | 'DEMO_REFUNDED'
+  | 'REFUNDED'
+  | 'FAILED'
 
 export interface PublicPricingResponse {
   bw_per_page: string | number

@@ -14,11 +14,31 @@ import type {
 import type {
   DemoPaymentConfirmRequest,
   DemoPaymentFailRequest,
+  JobStatus,
   PayJobResponse,
   PaymentVerifyRequest,
   PrintJobResponse,
   PublicShopResponse,
 } from '../types/customer'
+import type {
+  DeviceCreateResponse,
+  DeviceListItemResponse,
+  JobQuoteRequest,
+  JobStatusUpdateRequest,
+  OwnerPaymentResponse,
+  OwnerPricingResponse,
+  PricingUpdateRequest,
+  PublicPlanResponse,
+  QRResponse,
+  RefundResponse,
+  ShopDetailResponse,
+  ShopUpdateRequest,
+  StaffCreateRequest,
+  StaffResponse,
+  SubscriptionCheckoutResponse,
+  SubscriptionConfirmResponse,
+  SubscriptionDetailResponse,
+} from '../types/owner'
 
 const DEFAULT_API_URL = 'http://localhost:8000'
 const REFRESH_TOKEN_STORAGE_KEY = 'xeroxy_refresh_token'
@@ -239,6 +259,110 @@ export async function apiFetch<T>(path: string, options: ApiRequestOptions = {})
   return parsed as T
 }
 
+function sendXhrUpload(
+  normalizedPath: string,
+  formData: FormData,
+  onProgress?: (percent: number | null) => void,
+): Promise<{ status: number; body: unknown }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `${API_BASE_URL}${normalizedPath}`)
+    if (inMemoryAccessToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${inMemoryAccessToken}`)
+    }
+    if (xhr.upload) {
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress?.(Math.min(100, Math.round((event.loaded / event.total) * 100)))
+        } else {
+          onProgress?.(null)
+        }
+      }
+    }
+    xhr.onload = () => {
+      let parsed: unknown = null
+      if (xhr.responseText) {
+        try {
+          parsed = JSON.parse(xhr.responseText)
+        } catch {
+          parsed = { message: xhr.responseText }
+        }
+      }
+      resolve({ status: xhr.status, body: parsed })
+    }
+    xhr.onerror = () => {
+      reject(
+        new ApiError('Unable to reach the server. Please check your connection and try again.', 0),
+      )
+    }
+    xhr.send(formData)
+  })
+}
+
+async function uploadWithProgress<T>(
+  path: string,
+  formData: FormData,
+  onProgress?: (percent: number | null) => void,
+  _retried = false,
+): Promise<T> {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`
+  const { status, body } = await sendXhrUpload(normalizedPath, formData, onProgress)
+
+  if (status === 401 && !_retried) {
+    const refreshed = await refreshSession()
+    if (refreshed) {
+      return uploadWithProgress<T>(normalizedPath, formData, onProgress, true)
+    }
+    clearTokens()
+    unauthorizedHandler?.()
+    throw new ApiError('Your session has expired. Please log in again.', 401)
+  }
+
+  if (status < 200 || status >= 300) {
+    throw new ApiError(extractPlainErrorMessage(body, status), status)
+  }
+
+  return body as T
+}
+
+async function downloadBinary(
+  path: string,
+  _retried = false,
+): Promise<{ blob: Blob; filename: string | null }> {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`
+  const headers: Record<string, string> = {}
+  if (inMemoryAccessToken) {
+    headers['Authorization'] = `Bearer ${inMemoryAccessToken}`
+  }
+
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE_URL}${normalizedPath}`, { method: 'GET', headers })
+  } catch {
+    throw new ApiError('Unable to reach the server. Please check your connection and try again.', 0)
+  }
+
+  if (response.status === 401 && !_retried) {
+    const refreshed = await refreshSession()
+    if (refreshed) {
+      return downloadBinary(normalizedPath, true)
+    }
+    clearTokens()
+    unauthorizedHandler?.()
+    throw new ApiError('Your session has expired. Please log in again.', 401)
+  }
+
+  if (!response.ok) {
+    const parsed = await parseResponseBody(response)
+    throw new ApiError(extractPlainErrorMessage(parsed, response.status), response.status)
+  }
+
+  const disposition = response.headers.get('content-disposition') || ''
+  const match = disposition.match(/filename="?([^"]+)"?/i)
+  const blob = await response.blob()
+  return { blob, filename: match?.[1] || null }
+}
+
 export const authApi = {
   login(payload: LoginRequest): Promise<TokenResponse> {
     return apiFetch<TokenResponse>('/auth/login', {
@@ -320,12 +444,8 @@ export const shopApi = {
 }
 
 export const customerApi = {
-  createJob(formData: FormData): Promise<PrintJobResponse> {
-    return apiFetch<PrintJobResponse>('/customer/jobs', {
-      method: 'POST',
-      body: formData,
-      auth: true,
-    })
+  createJob(formData: FormData, onProgress?: (percent: number | null) => void): Promise<PrintJobResponse> {
+    return uploadWithProgress<PrintJobResponse>('/customer/jobs', formData, onProgress)
   },
 
   listJobs(): Promise<PrintJobResponse[]> {
@@ -376,6 +496,170 @@ export const customerApi = {
     return apiFetch<PayJobResponse>('/customer/payments/verify', {
       method: 'POST',
       body: payload,
+      auth: true,
+    })
+  },
+}
+
+export const plansApi = {
+  listPlans(): Promise<PublicPlanResponse[]> {
+    return apiFetch<PublicPlanResponse[]>('/plans', { method: 'GET', auth: false })
+  },
+}
+
+export const ownerApi = {
+  getShop(): Promise<ShopDetailResponse> {
+    return apiFetch<ShopDetailResponse>('/owner/shop', { method: 'GET', auth: true })
+  },
+
+  updateShop(payload: ShopUpdateRequest): Promise<ShopDetailResponse> {
+    return apiFetch<ShopDetailResponse>('/owner/shop', {
+      method: 'PUT',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  getPricing(): Promise<OwnerPricingResponse> {
+    return apiFetch<OwnerPricingResponse>('/owner/pricing', { method: 'GET', auth: true })
+  },
+
+  updatePricing(payload: PricingUpdateRequest): Promise<OwnerPricingResponse> {
+    return apiFetch<OwnerPricingResponse>('/owner/pricing', {
+      method: 'PUT',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  getQr(): Promise<QRResponse> {
+    return apiFetch<QRResponse>('/owner/qr', { method: 'GET', auth: true })
+  },
+
+  getSubscription(): Promise<SubscriptionDetailResponse> {
+    return apiFetch<SubscriptionDetailResponse>('/owner/subscription', {
+      method: 'GET',
+      auth: true,
+    })
+  },
+
+  checkoutSubscription(planCode: string): Promise<SubscriptionCheckoutResponse> {
+    return apiFetch<SubscriptionCheckoutResponse>('/owner/subscription/checkout', {
+      method: 'POST',
+      body: { plan_code: planCode },
+      auth: true,
+    })
+  },
+
+  demoConfirmSubscription(payload: {
+    payment_id?: string | null
+    provider_order_id?: string | null
+  }): Promise<SubscriptionConfirmResponse> {
+    return apiFetch<SubscriptionConfirmResponse>('/owner/subscription/demo-confirm', {
+      method: 'POST',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  cancelSubscription(): Promise<SubscriptionDetailResponse> {
+    return apiFetch<SubscriptionDetailResponse>('/owner/subscription/cancel', {
+      method: 'POST',
+      auth: true,
+    })
+  },
+
+  cancelDowngrade(): Promise<SubscriptionDetailResponse> {
+    return apiFetch<SubscriptionDetailResponse>('/owner/subscription/cancel-downgrade', {
+      method: 'POST',
+      auth: true,
+    })
+  },
+
+  listJobs(status?: JobStatus): Promise<PrintJobResponse[]> {
+    const query = status ? `?status=${encodeURIComponent(status)}` : ''
+    return apiFetch<PrintJobResponse[]>(`/owner/jobs${query}`, { method: 'GET', auth: true })
+  },
+
+  getJob(jobId: string): Promise<PrintJobResponse> {
+    return apiFetch<PrintJobResponse>(`/owner/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'GET',
+      auth: true,
+    })
+  },
+
+  updateJobStatus(jobId: string, payload: JobStatusUpdateRequest): Promise<PrintJobResponse> {
+    return apiFetch<PrintJobResponse>(`/owner/jobs/${encodeURIComponent(jobId)}/status`, {
+      method: 'PATCH',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  quoteJob(jobId: string, payload: JobQuoteRequest): Promise<PrintJobResponse> {
+    return apiFetch<PrintJobResponse>(`/owner/jobs/${encodeURIComponent(jobId)}/quote`, {
+      method: 'PATCH',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  markJobCashPaid(jobId: string): Promise<PrintJobResponse> {
+    return apiFetch<PrintJobResponse>(
+      `/owner/jobs/${encodeURIComponent(jobId)}/mark-cash-paid`,
+      { method: 'PATCH', auth: true },
+    )
+  },
+
+  downloadJobFile(jobId: string): Promise<{ blob: Blob; filename: string | null }> {
+    return downloadBinary(`/owner/jobs/${encodeURIComponent(jobId)}/file`)
+  },
+
+  listPayments(): Promise<OwnerPaymentResponse[]> {
+    return apiFetch<OwnerPaymentResponse[]>('/owner/payments', { method: 'GET', auth: true })
+  },
+
+  markCashRefundReturned(refundId: string): Promise<RefundResponse> {
+    return apiFetch<RefundResponse>(
+      `/owner/refunds/${encodeURIComponent(refundId)}/mark-cash-returned`,
+      { method: 'PATCH', auth: true },
+    )
+  },
+
+  listDevices(): Promise<DeviceListItemResponse[]> {
+    return apiFetch<DeviceListItemResponse[]>('/owner/devices', { method: 'GET', auth: true })
+  },
+
+  createDevice(name: string): Promise<DeviceCreateResponse> {
+    return apiFetch<DeviceCreateResponse>('/owner/devices', {
+      method: 'POST',
+      body: { name },
+      auth: true,
+    })
+  },
+
+  revokeDevice(deviceId: string): Promise<DeviceListItemResponse> {
+    return apiFetch<DeviceListItemResponse>(
+      `/owner/devices/${encodeURIComponent(deviceId)}/revoke`,
+      { method: 'PATCH', auth: true },
+    )
+  },
+
+  listStaff(): Promise<StaffResponse[]> {
+    return apiFetch<StaffResponse[]>('/owner/staff', { method: 'GET', auth: true })
+  },
+
+  createStaff(payload: StaffCreateRequest): Promise<StaffResponse> {
+    return apiFetch<StaffResponse>('/owner/staff', {
+      method: 'POST',
+      body: payload,
+      auth: true,
+    })
+  },
+
+  toggleStaff(staffId: string): Promise<StaffResponse> {
+    return apiFetch<StaffResponse>(`/owner/staff/${encodeURIComponent(staffId)}/toggle`, {
+      method: 'PATCH',
       auth: true,
     })
   },

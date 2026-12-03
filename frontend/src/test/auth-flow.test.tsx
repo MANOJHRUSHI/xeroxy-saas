@@ -82,6 +82,51 @@ describe('Authentication routes, validation, and role redirects', () => {
       if (url.endsWith('/customer/jobs')) {
         return jsonResponse([])
       }
+      if (url.endsWith('/owner/jobs')) {
+        return jsonResponse([])
+      }
+      if (url.endsWith('/owner/shop')) {
+        return jsonResponse({
+          id: 'shop-1',
+          shop_code: 'SHOP1001',
+          name: 'Demo Shop',
+          mobile: '9876543210',
+          email: 'shop@example.com',
+          address: '12 Main Road',
+          is_active: true,
+          supports_a3: false,
+          supports_color: true,
+          supports_duplex: true,
+          allow_cash: false,
+          qr_target_url: 'http://localhost:5173/shop/SHOP1001',
+          pricing: null,
+          created_at: '2026-12-01T00:00:00Z',
+        })
+      }
+      if (url.endsWith('/owner/subscription')) {
+        return jsonResponse({
+          id: 'sub-1',
+          shop_id: 'shop-1',
+          plan_code: 'FREE_TRIAL',
+          next_plan_code: null,
+          plan_name: 'FREE_TRIAL',
+          plan: null,
+          status: 'TRIAL',
+          starts_at: '2026-12-01T00:00:00Z',
+          ends_at: '2026-12-04T00:00:00Z',
+          cancel_at_period_end: false,
+          days_left: 3,
+          in_grace: false,
+          grace_days_left: 0,
+          warning: null,
+          devices_used: 0,
+          max_devices: 5,
+          devices_over_limit: false,
+          jobs_used_this_month: 0,
+          max_jobs_per_month: null,
+          usage_period: 'Asia/Kolkata',
+        })
+      }
       return jsonResponse({})
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -239,7 +284,8 @@ describe('Authentication routes, validation, and role redirects', () => {
   it('submits shop owner registration to /auth/register-shop and redirects to /owner', async () => {
     const user = userEvent.setup()
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).endsWith('/auth/register-shop')) {
+      const url = String(input)
+      if (url.endsWith('/auth/register-shop')) {
         return jsonResponse(
           {
             access_token: 'owner-acc',
@@ -253,6 +299,49 @@ describe('Authentication routes, validation, and role redirects', () => {
           },
           201,
         )
+      }
+      if (url.endsWith('/owner/jobs')) return jsonResponse([])
+      if (url.endsWith('/owner/shop')) {
+        return jsonResponse({
+          id: 'shop-99',
+          shop_code: 'SHOP1099',
+          name: 'Campus Prints',
+          mobile: '9876543210',
+          email: 'shop@example.com',
+          address: '12 College Road',
+          is_active: true,
+          supports_a3: true,
+          supports_color: true,
+          supports_duplex: true,
+          allow_cash: false,
+          qr_target_url: 'http://localhost:5173/shop/SHOP1099',
+          pricing: null,
+          created_at: '2026-12-01T00:00:00Z',
+        })
+      }
+      if (url.endsWith('/owner/subscription')) {
+        return jsonResponse({
+          id: 'sub-99',
+          shop_id: 'shop-99',
+          plan_code: 'FREE_TRIAL',
+          next_plan_code: null,
+          plan_name: 'FREE_TRIAL',
+          plan: null,
+          status: 'TRIAL',
+          starts_at: '2026-12-01T00:00:00Z',
+          ends_at: '2026-12-04T00:00:00Z',
+          cancel_at_period_end: false,
+          days_left: 3,
+          in_grace: false,
+          grace_days_left: 0,
+          warning: null,
+          devices_used: 0,
+          max_devices: 5,
+          devices_over_limit: false,
+          jobs_used_this_month: 0,
+          max_jobs_per_month: null,
+          usage_period: 'Asia/Kolkata',
+        })
       }
       return jsonResponse({})
     })

@@ -7,6 +7,7 @@ import { Alert } from '../components/ui/Alert'
 import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
 import { Input } from '../components/ui/Input'
+import { Spinner } from '../components/ui/Spinner'
 import { useToast } from '../components/ui/Toast'
 import { ApiError, customerApi, shopApi } from '../lib/api'
 import {
@@ -50,7 +51,7 @@ export function NewPrintJobPage() {
   const [pageRangeError, setPageRangeError] = useState<string | null>(null)
   const [notesError, setNotesError] = useState<string | null>(null)
   const [serverError, setServerError] = useState<string | null>(null)
-  const [uploadProgress, setUploadProgress] = useState(0)
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null)
 
   const { data: shop, isLoading: shopLoading, isError: shopError } = useQuery({
     queryKey: ['public-shop', normalizedCode],
@@ -77,7 +78,7 @@ export function NewPrintJobPage() {
   }, [selectedFile])
 
   const createJobMutation = useMutation({
-    mutationFn: (formData: FormData) => customerApi.createJob(formData),
+    mutationFn: (formData: FormData) => customerApi.createJob(formData, setUploadProgress),
     onSuccess: (createdJob) => {
       setUploadProgress(100)
       queryClient.setQueryData(['customer', 'job', createdJob.id], createdJob)
@@ -86,7 +87,7 @@ export function NewPrintJobPage() {
       navigate(`/customer/jobs/${createdJob.id}`, { replace: true })
     },
     onError: (err) => {
-      setUploadProgress(0)
+      setUploadProgress(null)
       const msg =
         err instanceof ApiError
           ? err.message
@@ -95,19 +96,6 @@ export function NewPrintJobPage() {
       showToast(msg, 'error')
     },
   })
-
-  useEffect(() => {
-    if (!createJobMutation.isPending) {
-      return
-    }
-    setUploadProgress(25)
-    const timer = window.setInterval(() => {
-      setUploadProgress((prev) => (prev >= 90 ? 90 : prev + 15))
-    }, 250)
-    return () => {
-      window.clearInterval(timer)
-    }
-  }, [createJobMutation.isPending])
 
   const selectedFileType = detectUploadFileType(selectedFile)
 
@@ -444,25 +432,32 @@ export function NewPrintJobPage() {
           </div>
 
           {createJobMutation.isPending ? (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs font-medium text-ink-muted">
-                <span>Uploading and calculating price...</span>
-                <span>{uploadProgress}%</span>
-              </div>
-              <div
-                role="progressbar"
-                aria-label="Upload progress"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={uploadProgress}
-                className="h-2.5 w-full overflow-hidden rounded-full bg-surface-muted"
-              >
+            uploadProgress !== null ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-medium text-ink-muted">
+                  <span>Uploading file...</span>
+                  <span>{uploadProgress}%</span>
+                </div>
                 <div
-                  className="h-full rounded-full bg-primary transition-all duration-200"
-                  style={{ width: `${uploadProgress}%` }}
-                />
+                  role="progressbar"
+                  aria-label="Upload progress"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={uploadProgress}
+                  className="h-2.5 w-full overflow-hidden rounded-full bg-surface-muted"
+                >
+                  <div
+                    className="h-full rounded-full bg-primary transition-all duration-150"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="flex items-center gap-2 rounded-control border border-surface-border bg-background px-3.5 py-2.5 text-xs font-medium text-ink-muted">
+                <Spinner size="sm" label="Uploading file" className="text-primary" />
+                <span>Uploading document and calculating price...</span>
+              </div>
+            )
           ) : null}
 
           <div className="flex flex-col gap-2.5 sm:flex-row">

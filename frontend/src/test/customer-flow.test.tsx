@@ -178,14 +178,30 @@ describe('Customer flow', () => {
     let capturedFormData: FormData | null = null
     const createdJob = makeJob('PENDING', { id: 'new-job-id', total_amount: '24.00' })
 
-    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    class MockXMLHttpRequest {
+      upload: { onprogress?: (event: { lengthComputable: boolean; loaded: number; total: number }) => void } = {}
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      status = 201
+      responseText = JSON.stringify(createdJob)
+      headers: Record<string, string> = {}
+
+      open() {}
+      setRequestHeader(key: string, value: string) {
+        this.headers[key] = value
+      }
+      send(body: FormData) {
+        capturedFormData = body
+        this.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 })
+        this.onload?.()
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', MockXMLHttpRequest)
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = String(input)
       if (url.endsWith('/auth/me')) return jsonResponse(CUSTOMER_USER)
       if (url.endsWith('/shops/SHOP1001')) return jsonResponse(SAMPLE_SHOP)
-      if (url.endsWith('/customer/jobs') && init?.method === 'POST') {
-        capturedFormData = init.body as FormData
-        return jsonResponse(createdJob, 201)
-      }
       if (url.endsWith('/customer/jobs/new-job-id')) return jsonResponse(createdJob)
       if (url.endsWith('/customer/jobs')) return jsonResponse([createdJob])
       return jsonResponse({})
