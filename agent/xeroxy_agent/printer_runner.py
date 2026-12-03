@@ -1,11 +1,41 @@
 from pathlib import Path
+import re
 import subprocess
 
 from xeroxy_agent.config import ConfigError
 
+DEFAULT_MAX_COPIES = 100
+PAGE_RANGE_PATTERN = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
+MAX_PAGE_RANGE_LENGTH = 100
+
 
 class PrintExecutionError(RuntimeError):
-    """Raised when SumatraPDF printing fails or printer is missing."""
+    """Raised when SumatraPDF printing fails, printer is missing, or print params are unsafe."""
+
+
+def validate_page_range(page_range: str) -> str:
+    """Validate page range strictly (digits, commas, dashes only, <= 100 chars)."""
+    cleaned = (page_range or "").strip()
+    if not cleaned or cleaned.upper() == "ALL":
+        return ""
+    if len(cleaned) > MAX_PAGE_RANGE_LENGTH:
+        raise PrintExecutionError(
+            f"Page range exceeds maximum length of {MAX_PAGE_RANGE_LENGTH} characters."
+        )
+    if not PAGE_RANGE_PATTERN.fullmatch(cleaned):
+        raise PrintExecutionError(
+            f"Invalid page range '{page_range}': only digits, commas, and dashes are allowed."
+        )
+    for part in cleaned.split(","):
+        if "-" in part:
+            start_s, end_s = part.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if start < 1 or end < start:
+                raise PrintExecutionError(f"Invalid page range segment '{part}'.")
+        else:
+            if int(part) < 1:
+                raise PrintExecutionError(f"Invalid page number '{part}'.")
+    return cleaned
 
 
 def build_sumatra_print_command(
@@ -14,20 +44,23 @@ def build_sumatra_print_command(
     printer_name: str,
     pdf_path: Path,
     copies: int = 1,
+    max_copies: int = DEFAULT_MAX_COPIES,
     color_mode: str = "BW",
     duplex_mode: str = "SINGLE",
     page_range: str = "ALL",
 ) -> list[str]:
-    """Build SumatraPDF CLI argument list safely without shell string interpolation."""
+    """Build SumatraPDF CLI argument list safely with strict page range and copies cap."""
+    safe_copies = min(max(1, int(copies)), max(1, int(max_copies)))
+    safe_range = validate_page_range(page_range)
+
     settings_parts = [
-        f"{max(1, int(copies))}x",
+        f"{safe_copies}x",
         "color" if str(color_mode).upper() == "COLOR" else "monochrome",
     ]
     if str(duplex_mode).upper() == "DOUBLE":
         settings_parts.append("duplex")
-    cleaned_range = (page_range or "ALL").strip()
-    if cleaned_range and cleaned_range.upper() != "ALL":
-        settings_parts.append(cleaned_range)
+    if safe_range:
+        settings_parts.append(safe_range)
 
     return [
         sumatra_path,
@@ -46,6 +79,7 @@ def print_pdf(
     printer_name: str,
     pdf_path: Path,
     copies: int = 1,
+    max_copies: int = DEFAULT_MAX_COPIES,
     color_mode: str = "BW",
     duplex_mode: str = "SINGLE",
     page_range: str = "ALL",
@@ -65,6 +99,7 @@ def print_pdf(
         printer_name=printer_name.strip(),
         pdf_path=pdf_path,
         copies=copies,
+        max_copies=max_copies,
         color_mode=color_mode,
         duplex_mode=duplex_mode,
         page_range=page_range,

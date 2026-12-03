@@ -235,6 +235,9 @@ def test_worker_loop_picks_job_cleans_temp_on_failure_and_avoids_duplicate_print
         printed_cmds.append([sumatra_path, printer_name, str(pdf_path)])
 
     monkeypatch.setattr("xeroxy_agent.worker.print_pdf", fake_print_pdf)
+    clock = {"t": 100.0}
+    monkeypatch.setattr("xeroxy_agent.worker.time.monotonic", lambda: clock["t"])
+    monkeypatch.setattr("xeroxy_agent.worker.random.uniform", lambda a, b: 0.0)
 
     api = FakeApiClient()
     runner = AgentRunner(config=cfg, api_client=api, state_store=state)
@@ -246,7 +249,8 @@ def test_worker_loop_picks_job_cleans_temp_on_failure_and_avoids_duplicate_print
     assert not temp_dirs_seen[0].exists()
     assert state.has_pending_result("job-1")
 
-    # Second iteration: flushes pending report AND if job-1 arrives again it is NOT re-printed
+    # Advance past 2s backoff: flushes pending report AND if job-1 arrives again it is NOT re-printed
+    clock["t"] = 105.0
     runner.run_once()
     assert len(printed_cmds) == 1
     assert ("job-1", "PRINTED", None) in reported_results

@@ -83,7 +83,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             config.default_printer = installed[0]
             logger.info("Auto-selected default printer '%s'.", config.default_printer)
 
-    client = AgentApiClient(config.server_url, device_token=token)
+    client = AgentApiClient(
+        config.server_url,
+        device_token=token,
+        max_download_bytes=config.max_download_mb * 1024 * 1024,
+    )
     state = AgentStateStore(config.state_path)
     runner = AgentRunner(config=config, api_client=client, state_store=state)
 

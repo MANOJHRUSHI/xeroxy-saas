@@ -92,6 +92,12 @@ class AgentConfig:
     )
     device_id: Optional[str] = None
     device_code: Optional[str] = None
+    max_copies: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("XEROXY_AGENT_MAX_COPIES", "100")))
+    )
+    max_download_mb: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("XEROXY_AGENT_MAX_DOWNLOAD_MB", "50")))
+    )
     data_dir: Path = field(default_factory=get_app_data_dir)
 
     @property
@@ -110,6 +116,8 @@ class AgentConfig:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         payload = asdict(self)
         payload.pop("data_dir", None)
+        payload.pop("max_copies", None)
+        payload.pop("max_download_mb", None)
         tmp_path = self.config_path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp_path.replace(self.config_path)
