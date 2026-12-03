@@ -92,5 +92,6 @@ class Refund(Base, TimestampMixin):
         nullable=False,
     )
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     payment = relationship("Payment", back_populates="refund")

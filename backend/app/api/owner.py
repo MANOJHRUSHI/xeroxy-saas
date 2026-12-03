@@ -13,7 +13,7 @@ from app.models.enums import JobStatus, UserRole
 from app.models.shop import QRCode, Shop, ShopPricing, ShopStaff, Subscription
 from app.models.user import User
 from app.schemas.jobs import JobStatusUpdateRequest, PrintJobResponse
-from app.schemas.payments import JobQuoteRequest, OwnerPaymentResponse
+from app.schemas.payments import JobQuoteRequest, OwnerPaymentResponse, RefundResponse
 from app.schemas.owner import (
     PricingResponse,
     PricingUpdateRequest,
@@ -34,7 +34,7 @@ from app.services.job_service import (
     resolve_shop_job_file,
     update_shop_job_status,
 )
-from app.services.payment_service import list_shop_payments, mark_job_cash_paid
+from app.services.payment_service import list_shop_payments, mark_cash_refund_returned, mark_job_cash_paid
 from app.services.qr_service import build_shop_customer_url
 
 router = APIRouter(prefix="/owner", tags=["Shop Owner & Staff"])
@@ -339,7 +339,7 @@ def patch_owner_job_quote(
     request: Request,
     job_id: uuid.UUID,
     payload: JobQuoteRequest,
-    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER, UserRole.STAFF)),
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
     shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> PrintJobResponse:
@@ -358,7 +358,7 @@ def patch_owner_job_quote(
 def patch_owner_job_mark_cash_paid(
     request: Request,
     job_id: uuid.UUID,
-    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER, UserRole.STAFF)),
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
     shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
 ) -> PrintJobResponse:
@@ -370,6 +370,23 @@ def patch_owner_job_mark_cash_paid(
         ip_address=get_client_ip(request),
     )
     return _build_job_response(db, job, shop_code=shop.shop_code)
+
+
+@router.patch("/refunds/{refund_id}/mark-cash-returned", response_model=RefundResponse)
+def patch_owner_refund_mark_cash_returned(
+    request: Request,
+    refund_id: uuid.UUID,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> RefundResponse:
+    return mark_cash_refund_returned(
+        db,
+        user=current_user,
+        shop=shop,
+        refund_id=refund_id,
+        ip_address=get_client_ip(request),
+    )
 
 
 @router.get("/payments", response_model=list[OwnerPaymentResponse])

@@ -1,11 +1,13 @@
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import logging
 import secrets
 from typing import Optional
 import uuid
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -27,9 +29,13 @@ from app.schemas.payments import (
     DemoPaymentFailRequest,
     OwnerPaymentResponse,
     PayJobResponse,
+    PaymentVerifyRequest,
+    RefundResponse,
 )
 from app.services.audit_service import record_audit
-from app.services.payment_provider import DemoProvider, get_payment_provider
+from app.services.payment_provider import get_payment_provider
+
+logger = logging.getLogger(__name__)
 
 
 def _to_paise(amount: Decimal) -> int:
@@ -226,6 +232,7 @@ def _find_customer_payment(
     provider_order_id: Optional[str],
     job_id: Optional[uuid.UUID],
     payment_id: Optional[uuid.UUID],
+    lock: bool = True,
 ) -> tuple[Payment, Order, PrintJob]:
     if not any((provider_order_id, job_id, payment_id)):
         raise HTTPException(
@@ -234,7 +241,7 @@ def _find_customer_payment(
         )
 
     stmt = (
-        select(Payment, Order, PrintJob)
+        select(Payment.payment_id, Order.id, PrintJob.id)
         .join(Order, Payment.order_id == Order.id)
         .join(PrintJob, Payment.print_job_id == PrintJob.id)
         .where(PrintJob.customer_id == customer.id)
@@ -249,7 +256,108 @@ def _find_customer_payment(
     row = db.execute(stmt).first()
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found.")
-    return row[0], row[1], row[2]
+
+    p_id, o_id, j_id = row[0], row[1], row[2]
+    if lock:
+        # Lock Job -> Payment -> Order in consistent order inside the transaction
+        job = db.scalar(select(PrintJob).where(PrintJob.id == j_id).with_for_update())
+        payment = db.scalar(select(Payment).where(Payment.payment_id == p_id).with_for_update())
+        order = db.scalar(select(Order).where(Order.id == o_id).with_for_update())
+    else:
+        job = db.scalar(select(PrintJob).where(PrintJob.id == j_id))
+        payment = db.scalar(select(Payment).where(Payment.payment_id == p_id))
+        order = db.scalar(select(Order).where(Order.id == o_id))
+
+    if not job or not payment or not order:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found.")
+    return payment, order, job
+
+
+def _finalize_payment_success(
+    db: Session,
+    *,
+    customer: User,
+    payment: Payment,
+    order: Order,
+    job: PrintJob,
+    provider_payment_id: Optional[str] = None,
+    signature: Optional[str] = None,
+    event_type: str = "DEMO_PAYMENT_CONFIRMED",
+    audit_action: str = "PAYMENT_DEMO_CONFIRMED",
+    ip_address: Optional[str] = None,
+) -> PayJobResponse:
+    # Re-check status after locking
+    if payment.payment_status == PaymentStatus.SUCCESS:
+        return _build_pay_response(payment, order, job)
+
+    if job.status != JobStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot confirm payment when job status is {job.status.value}.",
+        )
+
+    ensure_job_has_known_price_or_pages(db, job)
+
+    amount_rupees = job.total_amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    amount_paise = _to_paise(amount_rupees)
+    provider_impl = get_payment_provider(payment.provider)
+    try:
+        verification = provider_impl.verify_payment(
+            provider_order_id=payment.provider_order_id or "",
+            provider_payment_id=provider_payment_id,
+            signature=signature,
+        )
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+
+    now = datetime.now(timezone.utc)
+    payment.amount = amount_rupees
+    payment.amount_paise = amount_paise
+    payment.payment_status = PaymentStatus.SUCCESS
+    payment.transaction_id = payment.transaction_id or verification.provider_payment_id
+    payment.verified_at = now
+    order.status = OrderStatus.PAID
+    order.total_amount = amount_rupees
+
+    prev_status = job.status.value
+    job.status = JobStatus.PAID
+
+    _record_payment_event(
+        db,
+        payment=payment,
+        event_type=event_type,
+        payload={
+            "transaction_id": payment.transaction_id,
+            "amount_paise": amount_paise,
+            "currency": job.currency,
+        },
+        processed_at=now,
+    )
+    db.add(
+        PrintJobLog(
+            print_job_id=job.id,
+            actor_type=ActorType.CUSTOMER,
+            actor_id=str(customer.id),
+            previous_status=prev_status,
+            new_status=JobStatus.PAID.value,
+            message=f"Payment confirmed via {payment.provider} provider.",
+        )
+    )
+    record_audit(
+        db,
+        action=audit_action,
+        resource_type="payment",
+        resource_id=str(payment.payment_id),
+        user_id=customer.id,
+        shop_id=job.shop_id,
+        ip_address=ip_address,
+        metadata={"job_id": str(job.id), "amount_paise": amount_paise},
+    )
+    db.commit()
+    db.refresh(payment)
+    db.refresh(order)
+    db.refresh(job)
+    return _build_pay_response(payment, order, job)
 
 
 def confirm_demo_payment(
@@ -268,75 +376,51 @@ def confirm_demo_payment(
         provider_order_id=payload.provider_order_id,
         job_id=payload.job_id,
         payment_id=payload.payment_id,
+        lock=True,
     )
 
     if payment.provider != "demo":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment is not a demo payment.")
 
-    # Idempotent repeat confirm
-    if payment.payment_status == PaymentStatus.SUCCESS:
-        return _build_pay_response(payment, order, job)
-
-    if job.status != JobStatus.PENDING:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot confirm payment when job status is {job.status.value}.",
-        )
-
-    ensure_job_has_known_price_or_pages(db, job)
-
-    amount_rupees = job.total_amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    amount_paise = _to_paise(amount_rupees)
-    verification = DemoProvider().verify_payment(provider_order_id=payment.provider_order_id or "")
-
-    now = datetime.now(timezone.utc)
-    payment.amount = amount_rupees
-    payment.amount_paise = amount_paise
-    payment.payment_status = PaymentStatus.SUCCESS
-    payment.transaction_id = payment.transaction_id or verification.provider_payment_id
-    payment.verified_at = now
-    order.status = OrderStatus.PAID
-    order.total_amount = amount_rupees
-
-    prev_status = job.status.value
-    job.status = JobStatus.PAID
-
-    _record_payment_event(
+    return _finalize_payment_success(
         db,
+        customer=customer,
         payment=payment,
+        order=order,
+        job=job,
         event_type="DEMO_PAYMENT_CONFIRMED",
-        payload={
-            "transaction_id": payment.transaction_id,
-            "amount_paise": amount_paise,
-            "currency": job.currency,
-        },
-        processed_at=now,
-    )
-    db.add(
-        PrintJobLog(
-            print_job_id=job.id,
-            actor_type=ActorType.CUSTOMER,
-            actor_id=str(customer.id),
-            previous_status=prev_status,
-            new_status=JobStatus.PAID.value,
-            message="Payment confirmed via demo provider.",
-        )
-    )
-    record_audit(
-        db,
-        action="PAYMENT_DEMO_CONFIRMED",
-        resource_type="payment",
-        resource_id=str(payment.payment_id),
-        user_id=customer.id,
-        shop_id=job.shop_id,
+        audit_action="PAYMENT_DEMO_CONFIRMED",
         ip_address=ip_address,
-        metadata={"job_id": str(job.id), "amount_paise": amount_paise},
     )
-    db.commit()
-    db.refresh(payment)
-    db.refresh(order)
-    db.refresh(job)
-    return _build_pay_response(payment, order, job)
+
+
+def verify_customer_payment(
+    db: Session,
+    *,
+    customer: User,
+    payload: PaymentVerifyRequest,
+    ip_address: Optional[str] = None,
+) -> PayJobResponse:
+    payment, order, job = _find_customer_payment(
+        db,
+        customer=customer,
+        provider_order_id=payload.provider_order_id,
+        job_id=payload.job_id,
+        payment_id=payload.payment_id,
+        lock=True,
+    )
+    return _finalize_payment_success(
+        db,
+        customer=customer,
+        payment=payment,
+        order=order,
+        job=job,
+        provider_payment_id=payload.provider_payment_id,
+        signature=payload.signature,
+        event_type="PAYMENT_VERIFIED",
+        audit_action="PAYMENT_VERIFIED",
+        ip_address=ip_address,
+    )
 
 
 def fail_demo_payment(
@@ -355,14 +439,24 @@ def fail_demo_payment(
         provider_order_id=payload.provider_order_id,
         job_id=payload.job_id,
         payment_id=payload.payment_id,
+        lock=True,
     )
 
     if payment.provider != "demo":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment is not a demo payment.")
-    if payment.payment_status == PaymentStatus.SUCCESS:
+
+    # Re-check status after locking
+    if payment.payment_status == PaymentStatus.SUCCESS or job.status == JobStatus.PAID:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_409_CONFLICT,
             detail="Completed payment cannot be marked as failed.",
+        )
+    if payment.payment_status == PaymentStatus.FAILED and job.status == JobStatus.PENDING:
+        return _build_pay_response(payment, order, job)
+    if job.status != JobStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot fail payment when job status is {job.status.value}.",
         )
 
     now = datetime.now(timezone.utc)
@@ -407,7 +501,9 @@ def mark_job_cash_paid(
             detail="Cash payments are disabled for this shop.",
         )
 
-    job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
+    job = db.scalar(
+        select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id).with_for_update()
+    )
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
 
@@ -518,13 +614,18 @@ def refund_paid_job_on_reject(
     ip_address: Optional[str] = None,
 ) -> Optional[Refund]:
     """Create a Refund row in the same transaction when a PAID job is rejected."""
-    payment = db.scalar(select(Payment).where(Payment.print_job_id == job.id))
+    payment = db.scalar(
+        select(Payment).where(Payment.print_job_id == job.id).with_for_update()
+    )
     if not payment or payment.payment_status != PaymentStatus.SUCCESS:
         return None
 
     existing_refund = db.scalar(select(Refund).where(Refund.payment_id == payment.payment_id))
     if existing_refund:
         return existing_refund
+
+    is_cash = payment.payment_mode == PaymentMode.CASH or payment.provider == "cash"
+    initial_status = RefundStatus.CASH_REFUND_DUE if is_cash else RefundStatus.REQUESTED
 
     refund = Refund(
         payment_id=payment.payment_id,
@@ -534,30 +635,51 @@ def refund_paid_job_on_reject(
         amount_paise=payment.amount_paise,
         currency=payment.currency,
         provider=payment.provider,
-        status=RefundStatus.REQUESTED,
+        status=initial_status,
         reason=reason or "Job rejected by shop",
     )
-    db.add(refund)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(refund)
+            db.flush()
+    except IntegrityError:
+        existing_refund = db.scalar(select(Refund).where(Refund.payment_id == payment.payment_id))
+        if existing_refund:
+            return existing_refund
+        raise
 
     now = datetime.now(timezone.utc)
-    if payment.provider == "demo":
-        provider_refund = DemoProvider().refund(
-            provider_payment_id=payment.transaction_id or payment.provider_order_id or str(payment.payment_id),
-            amount_paise=payment.amount_paise,
+    if not is_cash:
+        settings = get_settings()
+        provider_impl = (
+            get_payment_provider()
+            if payment.provider == settings.payments_provider
+            else get_payment_provider(payment.provider)
         )
-        refund.provider_refund_id = provider_refund.provider_refund_id
-        refund.status = RefundStatus.DEMO_REFUNDED
-    elif payment.provider == "razorpay":
-        provider_refund = get_payment_provider().refund(
-            provider_payment_id=payment.transaction_id or "",
-            amount_paise=payment.amount_paise,
-        )
-        refund.provider_refund_id = provider_refund.provider_refund_id
-        refund.status = RefundStatus.REFUNDED
+        try:
+            provider_refund = provider_impl.refund(
+                provider_payment_id=payment.transaction_id or payment.provider_order_id or str(payment.payment_id),
+                amount_paise=payment.amount_paise,
+            )
+            refund.provider_refund_id = provider_refund.provider_refund_id
+            refund.status = (
+                RefundStatus.DEMO_REFUNDED
+                if getattr(provider_refund, "demo", False)
+                else RefundStatus.REFUNDED
+            )
+        except Exception as exc:
+            logger.error(
+                "Refund provider call failed for payment_id=%s job_id=%s provider=%s: %s",
+                payment.payment_id,
+                job.id,
+                payment.provider,
+                exc,
+            )
+            refund.status = RefundStatus.REQUESTED
+            refund.error_message = str(exc) or exc.__class__.__name__
 
     payment.payment_status = PaymentStatus.REFUND_PENDING
-    order = db.scalar(select(Order).where(Order.id == payment.order_id))
+    order = db.scalar(select(Order).where(Order.id == payment.order_id).with_for_update())
     if order:
         order.status = OrderStatus.CANCELLED
 
@@ -570,6 +692,7 @@ def refund_paid_job_on_reject(
             "provider_refund_id": refund.provider_refund_id,
             "status": refund.status.value,
             "amount_paise": refund.amount_paise,
+            "error_message": refund.error_message,
         },
         processed_at=now,
     )
@@ -581,14 +704,69 @@ def refund_paid_job_on_reject(
         user_id=user.id,
         shop_id=job.shop_id,
         ip_address=ip_address,
-        metadata={"job_id": str(job.id), "status": refund.status.value},
+        metadata={
+            "job_id": str(job.id),
+            "status": refund.status.value,
+            "error_message": refund.error_message,
+        },
     )
     return refund
 
 
+def mark_cash_refund_returned(
+    db: Session,
+    *,
+    user: User,
+    shop: Shop,
+    refund_id: uuid.UUID,
+    ip_address: Optional[str] = None,
+) -> RefundResponse:
+    refund = db.scalar(
+        select(Refund).where(Refund.id == refund_id, Refund.shop_id == shop.id).with_for_update()
+    )
+    if not refund:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Refund not found.")
+
+    if refund.status == RefundStatus.CASH_RETURNED:
+        return RefundResponse.model_validate(refund, from_attributes=True)
+
+    if refund.status != RefundStatus.CASH_REFUND_DUE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Only CASH_REFUND_DUE refunds can be marked returned (current status: {refund.status.value}).",
+        )
+
+    payment = db.scalar(
+        select(Payment).where(Payment.payment_id == refund.payment_id).with_for_update()
+    )
+    refund.status = RefundStatus.CASH_RETURNED
+    if payment is not None:
+        payment.payment_status = PaymentStatus.CANCELLED
+        _record_payment_event(
+            db,
+            payment=payment,
+            event_type="CASH_REFUND_RETURNED",
+            payload={"refund_id": str(refund.id), "marked_by": str(user.id)},
+        )
+
+    record_audit(
+        db,
+        action="REFUND_CASH_RETURNED",
+        resource_type="refund",
+        resource_id=str(refund.id),
+        user_id=user.id,
+        shop_id=shop.id,
+        ip_address=ip_address,
+        metadata={"print_job_id": str(refund.print_job_id), "amount_paise": refund.amount_paise},
+    )
+    db.commit()
+    db.refresh(refund)
+    return RefundResponse.model_validate(refund, from_attributes=True)
+
+
 def list_shop_payments(db: Session, *, shop: Shop) -> list[OwnerPaymentResponse]:
     rows = db.execute(
-        select(Payment, Refund.status)
+        select(Payment, Refund)
         .outerjoin(Refund, Refund.payment_id == Payment.payment_id)
         .where(Payment.shop_id == shop.id)
         .order_by(Payment.created_at.desc())
@@ -605,8 +783,10 @@ def list_shop_payments(db: Session, *, shop: Shop) -> list[OwnerPaymentResponse]
             payment_method=payment.payment_method,
             provider=payment.provider,
             provider_order_id=payment.provider_order_id,
-            refund_status=refund_status,
+            refund_id=refund.id if refund else None,
+            refund_status=refund.status if refund else None,
+            refund_error_message=refund.error_message if refund else None,
             created_at=payment.created_at,
         )
-        for payment, refund_status in rows
+        for payment, refund in rows
     ]

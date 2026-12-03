@@ -14,6 +14,7 @@ from app.schemas.payments import (
     DemoPaymentConfirmRequest,
     DemoPaymentFailRequest,
     PayJobResponse,
+    PaymentVerifyRequest,
 )
 from app.services.job_service import (
     cancel_customer_job,
@@ -26,6 +27,7 @@ from app.services.payment_service import (
     confirm_demo_payment,
     create_or_reuse_job_payment,
     fail_demo_payment,
+    verify_customer_payment,
 )
 from app.services.upload_service import validate_and_store_upload
 
@@ -168,6 +170,21 @@ def demo_fail_payment_endpoint(
     db: Session = Depends(get_db),
 ) -> PayJobResponse:
     return fail_demo_payment(
+        db,
+        customer=current_user,
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/payments/verify", response_model=PayJobResponse)
+def verify_customer_payment_endpoint(
+    request: Request,
+    payload: PaymentVerifyRequest,
+    current_user: User = Depends(require_roles(UserRole.CUSTOMER)),
+    db: Session = Depends(get_db),
+) -> PayJobResponse:
+    return verify_customer_payment(
         db,
         customer=current_user,
         payload=payload,

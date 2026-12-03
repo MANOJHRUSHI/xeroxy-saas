@@ -1,5 +1,6 @@
 from decimal import Decimal
 import io
+import logging
 import uuid
 
 from fastapi.testclient import TestClient
@@ -7,13 +8,17 @@ from pydantic import ValidationError
 from pypdf import PdfWriter
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.models.audit import AuditLog
 from app.models.enums import JobStatus, PaymentStatus, RefundStatus
 from app.models.job import Order, PrintJob
-from app.models.payment import Payment, Refund
-from app.services.payment_provider import RazorpayProvider
+from app.models.payment import Payment, PaymentEvent, Refund
+from app.models.user import User
+from app.services.payment_provider import PaymentProvider, RazorpayProvider
+from app.services.payment_service import refund_paid_job_on_reject
 
 
 def _make_pdf_bytes(num_pages: int = 3) -> bytes:
@@ -391,3 +396,300 @@ def test_unknown_page_doc_blocked_until_owner_sets_pages_or_price(client: TestCl
         ).status_code
         == 200
     )
+
+
+def test_confirm_twice_reject_twice_conflict_and_duplicate_refund_integrity_error(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=5)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    cust = _register_customer(client, idx=6)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    job_res = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("race.pdf", _make_pdf_bytes(3), "application/pdf")},
+    )
+    assert job_res.status_code == 201
+    job_id = job_res.json()["id"]
+
+    pay_res = client.post(f"/customer/jobs/{job_id}/pay", headers=cust_headers).json()
+    order_id = pay_res["provider_order_id"]
+
+    # Confirm twice in a row -> both 200 idempotent, single confirmation PaymentEvent
+    c1 = client.post("/customer/payments/demo-confirm", headers=cust_headers, json={"provider_order_id": order_id})
+    c2 = client.post("/customer/payments/demo-confirm", headers=cust_headers, json={"provider_order_id": order_id})
+    assert c1.status_code == 200
+    assert c2.status_code == 200
+    assert c2.json()["payment_status"] == PaymentStatus.SUCCESS.value
+    assert c2.json()["job_status"] == JobStatus.PAID.value
+
+    # demo-fail after already paid returns clean 409 Conflict (never 500)
+    fail_after_paid = client.post(
+        "/customer/payments/demo-fail",
+        headers=cust_headers,
+        json={"provider_order_id": order_id},
+    )
+    assert fail_after_paid.status_code == 409
+
+    # Reject twice in a row -> both 200 idempotent, single Refund created
+    r1 = client.patch(f"/owner/jobs/{job_id}/status", headers=owner_headers, json={"status": "REJECTED"})
+    r2 = client.patch(f"/owner/jobs/{job_id}/status", headers=owner_headers, json={"status": "REJECTED"})
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r2.json()["status"] == JobStatus.REJECTED.value
+
+    with db_session_factory() as db:
+        confirm_events = db.scalars(
+            select(PaymentEvent).where(
+                PaymentEvent.payment_id == uuid.UUID(pay_res["payment_id"]),
+                PaymentEvent.event_type == "DEMO_PAYMENT_CONFIRMED",
+            )
+        ).all()
+        assert len(confirm_events) == 1
+        refunds = db.scalars(select(Refund).where(Refund.print_job_id == uuid.UUID(job_id))).all()
+        assert len(refunds) == 1
+
+    # Confirming an already rejected unpaid job returns clean 409 Conflict
+    rejected_job = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("rej.pdf", _make_pdf_bytes(3), "application/pdf")},
+    ).json()
+    rej_pay = client.post(f"/customer/jobs/{rejected_job['id']}/pay", headers=cust_headers).json()
+    assert (
+        client.patch(
+            f"/owner/jobs/{rejected_job['id']}/status",
+            headers=owner_headers,
+            json={"status": "REJECTED"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/customer/payments/demo-confirm",
+            headers=cust_headers,
+            json={"provider_order_id": rej_pay["provider_order_id"]},
+        ).status_code
+        == 409
+    )
+
+    # Unit test: simulate a race where duplicate Refund insert triggers IntegrityError
+    with db_session_factory() as db:
+        job_row = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(job_id)))
+        payment_row = db.scalar(select(Payment).where(Payment.print_job_id == uuid.UUID(job_id)))
+        owner_user = db.scalar(select(User).where(User.email == "payowner5@example.com"))
+        existing = db.scalar(select(Refund).where(Refund.payment_id == payment_row.payment_id))
+        assert job_row is not None and payment_row is not None and owner_user is not None and existing is not None
+
+        # Force SUCCESS status & make the initial pre-check miss the existing Refund so INSERT runs and hits UNIQUE
+        payment_row.payment_status = PaymentStatus.SUCCESS
+        db.commit()
+
+        orig_scalar = db.scalar
+        miss_once = {"done": False}
+
+        def fake_scalar(stmt, *args, **kwargs):
+            sql_text = str(stmt)
+            if not miss_once["done"] and "FROM refunds" in sql_text:
+                miss_once["done"] = True
+                return None
+            return orig_scalar(stmt, *args, **kwargs)
+
+        db.scalar = fake_scalar  # type: ignore[method-assign]
+        returned = refund_paid_job_on_reject(
+            db,
+            job=job_row,
+            reason="Simulated duplicate race",
+            user=owner_user,
+        )
+        assert returned is not None
+        assert returned.id == existing.id
+
+
+def test_cash_refund_due_mark_returned_and_cross_shop_isolation(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop_a = _register_shop(client, idx=6)
+    shop_b = _register_shop(client, idx=7)
+    headers_a = {"Authorization": f"Bearer {shop_a['access_token']}"}
+    headers_b = {"Authorization": f"Bearer {shop_b['access_token']}"}
+    assert client.put("/owner/shop", headers=headers_a, json={"allow_cash": True}).status_code == 200
+
+    cust = _register_customer(client, idx=7)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    job = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop_a["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("cash_refund.pdf", _make_pdf_bytes(3), "application/pdf")},
+    ).json()
+
+    assert client.patch(f"/owner/jobs/{job['id']}/mark-cash-paid", headers=headers_a).status_code == 200
+    rej = client.patch(
+        f"/owner/jobs/{job['id']}/status",
+        headers=headers_a,
+        json={"status": "REJECTED", "message": "Power outage"},
+    )
+    assert rej.status_code == 200
+
+    with db_session_factory() as db:
+        refund = db.scalar(select(Refund).where(Refund.print_job_id == uuid.UUID(job["id"])))
+        assert refund is not None
+        assert refund.status == RefundStatus.CASH_REFUND_DUE
+        refund_id = str(refund.id)
+
+    payments_list = client.get("/owner/payments", headers=headers_a).json()
+    assert len(payments_list) == 1
+    assert payments_list[0]["refund_status"] == RefundStatus.CASH_REFUND_DUE.value
+    assert payments_list[0]["refund_id"] == refund_id
+
+    # Shop B gets 404 when attempting to mark Shop A's cash refund returned
+    assert (
+        client.patch(f"/owner/refunds/{refund_id}/mark-cash-returned", headers=headers_b).status_code
+        == 404
+    )
+
+    # Shop A marks cash returned -> CASH_RETURNED + AuditLog
+    returned_res = client.patch(f"/owner/refunds/{refund_id}/mark-cash-returned", headers=headers_a)
+    assert returned_res.status_code == 200, returned_res.text
+    assert returned_res.json()["status"] == RefundStatus.CASH_RETURNED.value
+
+    payments_after = client.get("/owner/payments", headers=headers_a).json()
+    assert payments_after[0]["refund_status"] == RefundStatus.CASH_RETURNED.value
+
+    with db_session_factory() as db:
+        audit = db.scalar(
+            select(AuditLog).where(
+                AuditLog.resource_id == refund_id,
+                AuditLog.action == "REFUND_CASH_RETURNED",
+            )
+        )
+        assert audit is not None
+
+
+def test_failing_refund_provider_keeps_requested_with_error_message(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    shop = _register_shop(client, idx=8)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    cust = _register_customer(client, idx=8)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    job = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("rzp_fail.pdf", _make_pdf_bytes(3), "application/pdf")},
+    ).json()
+    pay = client.post(f"/customer/jobs/{job['id']}/pay", headers=cust_headers).json()
+    assert (
+        client.post(
+            "/customer/payments/demo-confirm",
+            headers=cust_headers,
+            json={"provider_order_id": pay["provider_order_id"]},
+        ).status_code
+        == 200
+    )
+
+    # Mark payment provider as razorpay in DB and stub RazorpayProvider.refund raises NotImplementedError
+    with db_session_factory() as db:
+        p = db.scalar(select(Payment).where(Payment.payment_id == uuid.UUID(pay["payment_id"])))
+        assert p is not None
+        p.provider = "razorpay"
+        db.commit()
+
+    caplog.set_level(logging.ERROR)
+    rej = client.patch(
+        f"/owner/jobs/{job['id']}/status",
+        headers=owner_headers,
+        json={"status": "REJECTED", "message": "Cannot fulfill"},
+    )
+    assert rej.status_code == 200, rej.text
+    assert rej.json()["status"] == JobStatus.REJECTED.value
+
+    with db_session_factory() as db:
+        refund = db.scalar(select(Refund).where(Refund.print_job_id == uuid.UUID(job["id"])))
+        assert refund is not None
+        assert refund.status == RefundStatus.REQUESTED
+        assert refund.error_message is not None
+        assert "not yet implemented" in refund.error_message.lower()
+
+    assert any("refund" in rec.message.lower() for rec in caplog.records if rec.levelno >= logging.ERROR)
+
+
+def test_staff_forbidden_on_mark_cash_paid_and_quote_amount(client: TestClient) -> None:
+    shop = _register_shop(client, idx=9)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    assert client.put("/owner/shop", headers=owner_headers, json={"allow_cash": True}).status_code == 200
+
+    staff_res = client.post(
+        "/owner/staff",
+        headers=owner_headers,
+        json={
+            "full_name": "Pay Staff",
+            "email": "paystaff9@example.com",
+            "mobile": "9111119909",
+            "password": "StaffPassword123!",
+        },
+    )
+    assert staff_res.status_code == 201
+    staff_token = client.post(
+        "/auth/login",
+        json={"email": "paystaff9@example.com", "password": "StaffPassword123!"},
+    ).json()["access_token"]
+    staff_headers = {"Authorization": f"Bearer {staff_token}"}
+
+    cust = _register_customer(client, idx=9)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    doc_job = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("staff_block.doc", _make_doc_bytes(), "application/msword")},
+    ).json()
+
+    # Staff gets 403 on setting quote and marking cash paid
+    assert (
+        client.patch(
+            f"/owner/jobs/{doc_job['id']}/quote",
+            headers=staff_headers,
+            json={"total_pages": 5, "total_amount": "15.00"},
+        ).status_code
+        == 403
+    )
+    assert client.patch(f"/owner/jobs/{doc_job['id']}/mark-cash-paid", headers=staff_headers).status_code == 403
+
+    # Owner succeeds on both quote and mark-cash-paid
+    assert (
+        client.patch(
+            f"/owner/jobs/{doc_job['id']}/quote",
+            headers=owner_headers,
+            json={"total_amount": "15.00"},
+        ).status_code
+        == 200
+    )
+    assert client.patch(f"/owner/jobs/{doc_job['id']}/mark-cash-paid", headers=owner_headers).status_code == 200
+
+    # Staff also gets 403 on marking cash refund returned
+    assert (
+        client.patch(
+            f"/owner/jobs/{doc_job['id']}/status",
+            headers=owner_headers,
+            json={"status": "REJECTED"},
+        ).status_code
+        == 200
+    )
+    refund_id = client.get("/owner/payments", headers=owner_headers).json()[0]["refund_id"]
+    assert client.patch(f"/owner/refunds/{refund_id}/mark-cash-returned", headers=staff_headers).status_code == 403
+    assert client.patch(f"/owner/refunds/{refund_id}/mark-cash-returned", headers=owner_headers).status_code == 200

@@ -69,6 +69,8 @@ class PaymentStatus(str, enum.Enum):
 
 class RefundStatus(str, enum.Enum):
     REQUESTED = "REQUESTED"
+    CASH_REFUND_DUE = "CASH_REFUND_DUE"
+    CASH_RETURNED = "CASH_RETURNED"
     DEMO_REFUNDED = "DEMO_REFUNDED"
     REFUNDED = "REFUNDED"
     FAILED = "FAILED"

@@ -92,10 +92,10 @@ class RazorpayProvider(PaymentProvider):
         raise NotImplementedError("Razorpay refund is not yet implemented.")
 
 
-def get_payment_provider() -> PaymentProvider:
-    provider_name = get_settings().payments_provider
-    if provider_name == "demo":
+def get_payment_provider(provider_name: Optional[str] = None) -> PaymentProvider:
+    selected = provider_name or get_settings().payments_provider
+    if selected == "demo":
         return DemoProvider()
-    if provider_name == "razorpay":
+    if selected == "razorpay":
         return RazorpayProvider()
-    raise ValueError(f"Unsupported PAYMENTS_PROVIDER: {provider_name}")
+    raise ValueError(f"Unsupported PAYMENTS_PROVIDER: {selected}")

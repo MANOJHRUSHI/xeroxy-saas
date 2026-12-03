@@ -464,9 +464,15 @@ def update_shop_job_status(
     message: Optional[str] = None,
     ip_address: Optional[str] = None,
 ) -> PrintJobResponse:
-    job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
+    job = db.scalar(
+        select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id).with_for_update()
+    )
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+
+    # Idempotent reject after locking
+    if job.status == JobStatus.REJECTED and new_status == JobStatus.REJECTED:
+        return _build_job_response(db, job, shop_code=shop.shop_code)
 
     allowed_next = ALLOWED_JOB_TRANSITIONS.get(job.status, set())
     if new_status not in allowed_next:
