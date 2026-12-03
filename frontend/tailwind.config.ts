@@ -14,8 +14,8 @@ const config: Config = {
         },
         ink: {
           DEFAULT: '#0F172A',
-          muted: '#475569',
-          subtle: '#64748B',
+          muted: '#334155',
+          subtle: '#475569',
         },
         background: '#F8FAFC',
         card: '#FFFFFF',

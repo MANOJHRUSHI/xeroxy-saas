@@ -1,4 +1,9 @@
 import type {
+  AdminPlanUpdateRequest,
+  AdminShopResponse,
+  AdminSubscriptionResponse,
+} from '../types/admin'
+import type {
   CustomerRegisterRequest,
   ForgotPasswordRequest,
   LoginRequest,
@@ -660,6 +665,58 @@ export const ownerApi = {
   toggleStaff(staffId: string): Promise<StaffResponse> {
     return apiFetch<StaffResponse>(`/owner/staff/${encodeURIComponent(staffId)}/toggle`, {
       method: 'PATCH',
+      auth: true,
+    })
+  },
+}
+
+export const adminApi = {
+  listShops(): Promise<AdminShopResponse[]> {
+    return apiFetch<AdminShopResponse[]>('/admin/shops', { method: 'GET', auth: true })
+  },
+
+  suspendShop(shopId: string, reason: string): Promise<AdminShopResponse> {
+    return apiFetch<AdminShopResponse>(`/admin/shops/${encodeURIComponent(shopId)}/suspend`, {
+      method: 'PATCH',
+      body: { reason },
+      auth: true,
+    })
+  },
+
+  unsuspendShop(shopId: string, reason: string): Promise<AdminShopResponse> {
+    return apiFetch<AdminShopResponse>(`/admin/shops/${encodeURIComponent(shopId)}/unsuspend`, {
+      method: 'PATCH',
+      body: { reason },
+      auth: true,
+    })
+  },
+
+  listSubscriptions(): Promise<AdminSubscriptionResponse[]> {
+    return apiFetch<AdminSubscriptionResponse[]>('/admin/subscriptions', {
+      method: 'GET',
+      auth: true,
+    })
+  },
+
+  extendSubscription(
+    shopId: string,
+    days: number,
+    reason: string,
+  ): Promise<AdminSubscriptionResponse> {
+    return apiFetch<AdminSubscriptionResponse>(
+      `/admin/subscriptions/${encodeURIComponent(shopId)}/extend`,
+      {
+        method: 'PATCH',
+        body: { days, reason },
+        auth: true,
+      },
+    )
+  },
+
+  updatePlan(code: string, payload: AdminPlanUpdateRequest): Promise<PublicPlanResponse> {
+    return apiFetch<PublicPlanResponse>(`/admin/plans/${encodeURIComponent(code)}`, {
+      method: 'PATCH',
+      body: payload,
       auth: true,
     })
   },

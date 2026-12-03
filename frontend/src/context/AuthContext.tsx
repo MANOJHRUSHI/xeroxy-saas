@@ -35,6 +35,8 @@ interface AuthContextValue {
   user: UserResponse | null
   isInitializing: boolean
   isAuthenticated: boolean
+  sessionExpiredMessage: string | null
+  clearSessionExpiredMessage: () => void
   applyAuthSession: (data: TokenResponse) => UserResponse
   refreshUser: () => Promise<UserResponse | null>
   logout: () => Promise<void>
@@ -45,9 +47,14 @@ const AuthContext = createContext<AuthContextValue | null>(null)
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const [user, setUser] = useState<UserResponse | null>(null)
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(null)
   const [isInitializing, setIsInitializing] = useState<boolean>(() =>
     Boolean(getAccessToken() || getRefreshToken()),
   )
+
+  const clearSessionExpiredMessage = useCallback(() => {
+    setSessionExpiredMessage(null)
+  }, [])
 
   const resetLocalAuth = useCallback(() => {
     clearTokens()
@@ -58,6 +65,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setUser(null)
+      setSessionExpiredMessage('Your session has expired. Please sign in again.')
       queryClient.clear()
     })
     return () => {
@@ -99,6 +107,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const applyAuthSession = useCallback((data: TokenResponse): UserResponse => {
     setTokens(data.access_token, data.refresh_token)
     setUser(data.user)
+    setSessionExpiredMessage(null)
     setIsInitializing(false)
     return data.user
   }, [])
@@ -132,11 +141,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       isInitializing,
       isAuthenticated: Boolean(user),
+      sessionExpiredMessage,
+      clearSessionExpiredMessage,
       applyAuthSession,
       refreshUser,
       logout,
     }),
-    [user, isInitializing, applyAuthSession, refreshUser, logout],
+    [
+      user,
+      isInitializing,
+      sessionExpiredMessage,
+      clearSessionExpiredMessage,
+      applyAuthSession,
+      refreshUser,
+      logout,
+    ],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

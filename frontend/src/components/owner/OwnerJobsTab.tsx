@@ -69,7 +69,9 @@ export function OwnerJobsTab({ isOwner, shop, onForbiddenBlocked }: OwnerJobsTab
 
   useEffect(() => {
     if (filteredJobs.length === 0) {
-      setSelectedJobId(null)
+      if (selectedJobId !== null) {
+        setSelectedJobId(null)
+      }
       return
     }
     if (!selectedJobId || !filteredJobs.some((j) => j.id === selectedJobId)) {
@@ -239,7 +241,7 @@ export function OwnerJobsTab({ isOwner, shop, onForbiddenBlocked }: OwnerJobsTab
       <div
         role="tablist"
         aria-label="Job queue status tabs"
-        className="flex gap-1.5 overflow-x-auto pb-1"
+        className="flex flex-wrap gap-1.5"
       >
         {QUEUE_TABS.map((tab) => {
           const count = (jobs || []).filter((j) => tab.statuses.includes(j.status)).length
@@ -250,7 +252,10 @@ export function OwnerJobsTab({ isOwner, shop, onForbiddenBlocked }: OwnerJobsTab
               type="button"
               role="tab"
               aria-selected={isActive}
-              onClick={() => setActiveQueueTab(tab.id)}
+              onClick={(e) => {
+                setActiveQueueTab(tab.id)
+                e.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'center' })
+              }}
               className={[
                 'inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-control border px-3 py-1.5 text-xs font-semibold transition-colors',
                 isActive

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 
 import { Button } from './Button'
 import { Input } from './Input'
@@ -12,6 +12,8 @@ export interface ConfirmDialogProps {
   confirmVariant?: 'primary' | 'danger'
   loading?: boolean
   showReasonInput?: boolean
+  requireReason?: boolean
+  minReasonLength?: number
   reasonLabel?: string
   reasonPlaceholder?: string
   onCancel: () => void
@@ -27,12 +29,46 @@ export function ConfirmDialog({
   confirmVariant = 'danger',
   loading = false,
   showReasonInput = false,
+  requireReason = false,
+  minReasonLength = 3,
   reasonLabel = 'Reason (optional)',
   reasonPlaceholder = 'Add a short note...',
   onCancel,
   onConfirm,
 }: ConfirmDialogProps) {
   const [reason, setReason] = useState('')
+  const [reasonError, setReasonError] = useState<string | null>(null)
+  const reasonInputRef = useRef<HTMLInputElement | null>(null)
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null)
+
+  const wasOpenRef = useRef(false)
+
+  useEffect(() => {
+    if (!open) {
+      if (wasOpenRef.current) {
+        setReason('')
+        setReasonError(null)
+      }
+      wasOpenRef.current = false
+      return
+    }
+    wasOpenRef.current = true
+    if (showReasonInput) {
+      reasonInputRef.current?.focus()
+    } else {
+      confirmButtonRef.current?.focus()
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !loading) {
+        onCancel()
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [open, loading, onCancel, showReasonInput])
 
   if (!open) {
     return null
@@ -40,7 +76,13 @@ export function ConfirmDialog({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    onConfirm(showReasonInput ? reason.trim() || undefined : undefined)
+    const cleaned = reason.trim()
+    if (showReasonInput && requireReason && cleaned.length < minReasonLength) {
+      setReasonError(`Please enter a reason of at least ${minReasonLength} characters.`)
+      return
+    }
+    setReasonError(null)
+    onConfirm(showReasonInput ? cleaned || undefined : undefined)
   }
 
   return (
@@ -52,6 +94,7 @@ export function ConfirmDialog({
     >
       <form
         onSubmit={handleSubmit}
+        noValidate
         className="w-full max-w-md space-y-4 rounded-card border border-surface-border bg-card p-5 shadow-soft-lg"
       >
         <div className="space-y-1.5">
@@ -63,11 +106,14 @@ export function ConfirmDialog({
 
         {showReasonInput ? (
           <Input
+            ref={reasonInputRef}
             label={reasonLabel}
             name="confirmReason"
             value={reason}
             maxLength={500}
+            required={requireReason}
             placeholder={reasonPlaceholder}
+            error={reasonError}
             onChange={(e) => setReason(e.target.value)}
           />
         ) : null}
@@ -76,7 +122,12 @@ export function ConfirmDialog({
           <Button variant="secondary" disabled={loading} onClick={onCancel}>
             {cancelLabel}
           </Button>
-          <Button type="submit" variant={confirmVariant} loading={loading}>
+          <Button
+            ref={confirmButtonRef}
+            type="submit"
+            variant={confirmVariant}
+            loading={loading}
+          >
             {confirmLabel}
           </Button>
         </div>

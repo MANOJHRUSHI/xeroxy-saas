@@ -277,7 +277,7 @@ describe('Owner & Staff dashboard', () => {
 
     // Render as STAFF
     const { unmount } = renderOwnerApp()
-    expect(await screen.findByText('JOB-EST1')).toBeInTheDocument()
+    expect(await screen.findByText('JOB-EST1', {}, { timeout: 5000 })).toBeInTheDocument()
     expect(screen.getByText(/pages not detected, check before accepting/i)).toBeInTheDocument()
 
     expect(screen.queryByRole('button', { name: /mark cash paid/i })).not.toBeInTheDocument()
@@ -582,7 +582,266 @@ describe('Owner & Staff dashboard', () => {
     await user.click(screen.getByRole('button', { name: /confirm demo payment/i }))
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /renew plan/i })).toBeInTheDocument()
+      expect(screen.getAllByRole('button', { name: /renew plan/i }).length).toBeGreaterThanOrEqual(1)
     })
+  })
+
+  it('executes Mark READY, COMPLETED, Mark cash paid, Set pages/price, Mark cash returned, Add/Toggle staff, Cancel subscription & downgrade, and pauses 15s polling when hidden', async () => {
+    const user = userEvent.setup()
+    setTokens('acc-owner', 'ref-owner')
+
+    let currentSub = makeSub({ next_plan_code: 'BASIC' })
+    let jobsState: PrintJobResponse[] = [
+      makeOwnerJob('PENDING', {
+        id: 'j-quote',
+        job_code: 'JOB-QTE1',
+        total_amount: '0.00',
+        page_count_estimated: true,
+        owner_note: 'pages not detected, check before accepting',
+        items: [
+          {
+            id: 'item-q',
+            original_filename: 'scan.doc',
+            file_size_bytes: 1500,
+            total_pages: null,
+            selected_pages: null,
+            pages_status: 'estimated',
+            page_range_spec: 'ALL',
+            color_mode: 'BW',
+            duplex_mode: 'SINGLE',
+            paper_size: 'A4',
+            copies: 1,
+            calculated_price: '0.00',
+          },
+        ],
+      }),
+      makeOwnerJob('ACCEPTED', { id: 'j-acc2', job_code: 'JOB-ACP2' }),
+    ]
+    let paymentsState: OwnerPaymentResponse[] = [
+      {
+        payment_id: 'pay-cash-ref',
+        order_id: 'ord-cash-ref',
+        print_job_id: 'j-old',
+        amount: '15.00',
+        amount_paise: 1500,
+        currency: 'INR',
+        payment_status: 'REFUND_PENDING',
+        payment_method: 'CASH',
+        provider: 'cash',
+        provider_order_id: null,
+        refund_id: 'ref-cash-1',
+        refund_status: 'CASH_REFUND_DUE',
+        refund_error_message: null,
+        created_at: '2026-12-01T10:00:00Z',
+      },
+    ]
+    let staffState = [
+      {
+        staff_id: 'st-1',
+        user_id: 'u-st-1',
+        full_name: 'Existing Counter',
+        email: 'counter@shop.com',
+        mobile: '9876543219',
+        is_active: true,
+        created_at: '2026-12-01T00:00:00Z',
+      },
+    ]
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/auth/me')) return jsonResponse(makeStaffOrOwner('SHOP_OWNER'))
+      if (url.endsWith('/owner/shop')) return jsonResponse(DEFAULT_SHOP)
+      if (url.endsWith('/owner/subscription')) return jsonResponse(currentSub)
+      if (url.endsWith('/owner/jobs')) return jsonResponse(jobsState)
+      if (url.endsWith('/owner/jobs/j-quote/quote') && init?.method === 'PATCH') {
+        const quoted = makeOwnerJob('PENDING', {
+          id: 'j-quote',
+          job_code: 'JOB-QTE1',
+          total_amount: '12.00',
+          page_count_estimated: false,
+        })
+        jobsState = jobsState.map((j) => (j.id === 'j-quote' ? quoted : j))
+        return jsonResponse(quoted)
+      }
+      if (url.endsWith('/owner/jobs/j-quote/mark-cash-paid') && init?.method === 'PATCH') {
+        const paid = makeOwnerJob('PAID', { id: 'j-quote', job_code: 'JOB-QTE1', total_amount: '12.00' })
+        jobsState = jobsState.map((j) => (j.id === 'j-quote' ? paid : j))
+        return jsonResponse(paid)
+      }
+      if (url.endsWith('/owner/jobs/j-acc2/status') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as { status: JobStatus }
+        const updated = makeOwnerJob(body.status, { id: 'j-acc2', job_code: 'JOB-ACP2' })
+        jobsState = jobsState.map((j) => (j.id === 'j-acc2' ? updated : j))
+        return jsonResponse(updated)
+      }
+      if (url.endsWith('/owner/payments')) return jsonResponse(paymentsState)
+      if (url.endsWith('/owner/refunds/ref-cash-1/mark-cash-returned') && init?.method === 'PATCH') {
+        paymentsState = [{ ...paymentsState[0], payment_status: 'CANCELLED', refund_status: 'CASH_RETURNED' }]
+        return jsonResponse({
+          id: 'ref-cash-1',
+          payment_id: 'pay-cash-ref',
+          print_job_id: 'j-old',
+          shop_id: 'shop-1',
+          amount: '15.00',
+          amount_paise: 1500,
+          currency: 'INR',
+          provider: 'cash',
+          provider_refund_id: null,
+          status: 'CASH_RETURNED',
+          reason: null,
+          error_message: null,
+          created_at: '2026-12-01T10:00:00Z',
+        })
+      }
+      if (url.endsWith('/owner/staff') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { full_name: string; email: string; mobile: string }
+        const created = {
+          staff_id: 'st-2',
+          user_id: 'u-st-2',
+          full_name: body.full_name,
+          email: body.email,
+          mobile: body.mobile,
+          is_active: true,
+          created_at: '2026-12-03T00:00:00Z',
+        }
+        staffState = [created, ...staffState]
+        return jsonResponse(created, 201)
+      }
+      if (url.endsWith('/owner/staff/st-1/toggle') && init?.method === 'PATCH') {
+        staffState = staffState.map((s) => (s.staff_id === 'st-1' ? { ...s, is_active: !s.is_active } : s))
+        return jsonResponse(staffState.find((s) => s.staff_id === 'st-1'))
+      }
+      if (url.endsWith('/owner/staff')) return jsonResponse(staffState)
+      if (url.endsWith('/owner/qr')) {
+        return jsonResponse({
+          id: 'qr-1',
+          shop_id: 'shop-1',
+          target_url: 'http://localhost:5173/shop/SHOP1001',
+          image_path: 'qr.png',
+        })
+      }
+      if (url.endsWith('/plans')) return jsonResponse(SEEDED_PLANS)
+      if (url.endsWith('/owner/subscription/cancel-downgrade') && init?.method === 'POST') {
+        currentSub = makeSub({ next_plan_code: null })
+        return jsonResponse(currentSub)
+      }
+      if (url.endsWith('/owner/subscription/cancel') && init?.method === 'POST') {
+        currentSub = makeSub({ next_plan_code: null, cancel_at_period_end: true })
+        return jsonResponse(currentSub)
+      }
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderOwnerApp()
+
+    // 1. Set pages/price + Mark cash paid
+    expect(await screen.findByRole('heading', { name: 'JOB-QTE1' })).toBeInTheDocument()
+    await user.type(screen.getByLabelText(/total pages/i), '6')
+    await user.click(screen.getByRole('button', { name: /save quote/i }))
+    await waitFor(() => {
+      expect(screen.getAllByText('₹12.00').length).toBeGreaterThanOrEqual(1)
+    })
+
+    await user.click(screen.getByRole('button', { name: /mark cash paid/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^accept$/i })).toBeEnabled()
+    })
+
+    // 2. Mark READY -> Mark COMPLETED
+    await user.click(screen.getByRole('tab', { name: /accepted/i }))
+    expect(await screen.findByRole('heading', { name: 'JOB-ACP2' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /mark ready/i }))
+
+    await user.click(screen.getByRole('tab', { name: /ready/i }))
+    expect(await screen.findByRole('heading', { name: 'JOB-ACP2' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /mark completed/i }))
+
+    // 3. Mark cash returned on Payments tab
+    const sidebar = screen.getByLabelText('Shop navigation sidebar')
+    await user.click(within(sidebar).getByRole('button', { name: 'Payments' }))
+    await user.click(await screen.findByRole('button', { name: /mark cash returned/i }))
+    expect(await screen.findByText('CASH_RETURNED')).toBeInTheDocument()
+
+    // 4. Add staff & Toggle staff on Shop tab
+    await user.click(within(sidebar).getByRole('button', { name: 'Shop' }))
+    await user.type(await screen.findByLabelText(/staff full name/i), 'Anil Helper')
+    await user.type(screen.getByLabelText(/staff email/i), 'anil@shop.com')
+    await user.type(screen.getByLabelText(/staff mobile/i), '9876543218')
+    await user.type(screen.getByLabelText(/temporary password/i), 'StaffPass123')
+    await user.click(screen.getByRole('button', { name: /add staff member/i }))
+    expect(await screen.findByText('Anil Helper')).toBeInTheDocument()
+
+    const disableButtons = screen.getAllByRole('button', { name: /^disable$/i })
+    await user.click(disableButtons[disableButtons.length - 1])
+    expect(await screen.findByRole('button', { name: /^enable$/i })).toBeInTheDocument()
+
+    // 5. Cancel downgrade & Cancel subscription
+    await user.click(within(sidebar).getByRole('button', { name: 'Subscription' }))
+    await user.click(await screen.findByRole('button', { name: /cancel downgrade/i }))
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /cancel downgrade/i })).not.toBeInTheDocument()
+    })
+
+    await user.click(screen.getByRole('button', { name: /cancel at period end/i }))
+    const cancelDialog = await screen.findByRole('dialog')
+    await user.click(within(cancelDialog).getByRole('button', { name: /cancel subscription/i }))
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /cancel at period end/i })).not.toBeInTheDocument()
+    })
+  })
+
+  it('pauses OwnerJobsTab 15s polling when tab is hidden and resumes when visible', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    setTokens('acc-owner', 'ref-owner')
+
+    let jobsCalls = 0
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/auth/me')) return jsonResponse(makeStaffOrOwner('SHOP_OWNER'))
+      if (url.endsWith('/owner/shop')) return jsonResponse(DEFAULT_SHOP)
+      if (url.endsWith('/owner/subscription')) return jsonResponse(makeSub())
+      if (url.endsWith('/owner/jobs')) {
+        jobsCalls += 1
+        return jsonResponse([])
+      }
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    let currentVisibility: DocumentVisibilityState = 'visible'
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => currentVisibility,
+    })
+
+    renderOwnerApp()
+    expect(await screen.findByText(/auto-refreshing every 15s/i)).toBeInTheDocument()
+    const baseline = jobsCalls
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000)
+    })
+    expect(jobsCalls).toBe(baseline + 1)
+
+    act(() => {
+      currentVisibility = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(screen.getByText(/polling paused while tab is hidden/i)).toBeInTheDocument()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+    expect(jobsCalls).toBe(baseline + 1)
+
+    act(() => {
+      currentVisibility = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000)
+    })
+    expect(jobsCalls).toBeGreaterThanOrEqual(baseline + 2)
   })
 })

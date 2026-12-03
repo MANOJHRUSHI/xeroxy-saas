@@ -18,7 +18,7 @@ interface FieldErrors {
 }
 
 export function LoginPage() {
-  const { user, isAuthenticated, applyAuthSession } = useAuth()
+  const { user, isAuthenticated, sessionExpiredMessage, clearSessionExpiredMessage, applyAuthSession } = useAuth()
   const { showToast } = useToast()
   const navigate = useNavigate()
   const location = useLocation()
@@ -68,6 +68,7 @@ export function LoginPage() {
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setServerError(null)
+    clearSessionExpiredMessage()
 
     const emailError = validateEmail(email)
     const passwordError = validateLoginPassword(password)
@@ -107,6 +108,9 @@ export function LoginPage() {
         }
       >
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
+          {sessionExpiredMessage && !serverError ? (
+            <Alert variant="warning">{sessionExpiredMessage}</Alert>
+          ) : null}
           {serverError ? <Alert variant="error">{serverError}</Alert> : null}
 
           <Input

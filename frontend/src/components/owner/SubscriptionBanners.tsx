@@ -1,3 +1,4 @@
+import { formatPlanName } from '../../lib/planNames'
 import type { ShopDetailResponse, SubscriptionDetailResponse } from '../../types/owner'
 import { Alert } from '../ui/Alert'
 import { Button } from '../ui/Button'
@@ -44,7 +45,7 @@ export function SubscriptionBanners({
   return (
     <div className="space-y-2.5">
       {subscription.status === 'TRIAL' ? (
-        <Alert variant="info" title="Free trial active">
+        <Alert variant="info" title={`${formatPlanName(subscription.plan_code)} active`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
               {subscription.days_left} day{subscription.days_left === 1 ? '' : 's'} left in your

@@ -82,6 +82,9 @@ describe('Authentication routes, validation, and role redirects', () => {
       if (url.endsWith('/customer/jobs')) {
         return jsonResponse([])
       }
+      if (url.endsWith('/admin/shops') || url.endsWith('/admin/subscriptions') || url.endsWith('/plans')) {
+        return jsonResponse([])
+      }
       if (url.endsWith('/owner/jobs')) {
         return jsonResponse([])
       }
@@ -133,7 +136,7 @@ describe('Authentication routes, validation, and role redirects', () => {
 
     renderApp(['/login'])
 
-    await user.type(screen.getByLabelText(/email address/i), `${role.toLowerCase()}@example.com`)
+    await user.type(await screen.findByLabelText(/email address/i), `${role.toLowerCase()}@example.com`)
     await user.type(screen.getByLabelText(/password/i), 'SecretPass123')
     await user.click(screen.getByRole('button', { name: /sign in/i }))
 
@@ -150,7 +153,7 @@ describe('Authentication routes, validation, and role redirects', () => {
 
     renderApp(['/login'])
 
-    await user.type(screen.getByLabelText(/email address/i), 'bad@example.com')
+    await user.type(await screen.findByLabelText(/email address/i), 'bad@example.com')
     await user.type(screen.getByLabelText(/password/i), 'WrongPassword')
     const submitBtn = screen.getByRole('button', { name: /sign in/i })
     await user.click(submitBtn)
@@ -175,7 +178,7 @@ describe('Authentication routes, validation, and role redirects', () => {
 
     renderApp(['/login'])
 
-    await user.type(screen.getByLabelText(/email address/i), 'customer@example.com')
+    await user.type(await screen.findByLabelText(/email address/i), 'customer@example.com')
     await user.type(screen.getByLabelText(/password/i), 'SecretPass123')
     const submitBtn = screen.getByRole('button', { name: /sign in/i })
     await user.click(submitBtn)
@@ -222,7 +225,7 @@ describe('Authentication routes, validation, and role redirects', () => {
 
     renderApp(['/login'])
 
-    await user.type(screen.getByLabelText(/email address/i), 'invalid-email')
+    await user.type(await screen.findByLabelText(/email address/i), 'invalid-email')
     await user.click(screen.getByRole('button', { name: /sign in/i }))
 
     expect(screen.getByText('Please enter a valid email address.')).toBeInTheDocument()
@@ -265,7 +268,7 @@ describe('Authentication routes, validation, and role redirects', () => {
 
     renderApp(['/register'])
 
-    await user.type(screen.getByLabelText(/full name/i), 'Neha Verma')
+    await user.type(await screen.findByLabelText(/full name/i), 'Neha Verma')
     await user.type(screen.getByLabelText(/email address/i), 'newcust@example.com')
     await user.type(screen.getByLabelText(/mobile number/i), '9876543210')
     await user.type(screen.getByLabelText(/password/i), 'StrongPass123')
@@ -349,7 +352,7 @@ describe('Authentication routes, validation, and role redirects', () => {
 
     renderApp(['/register-shop'])
 
-    await user.type(screen.getByLabelText(/shop name/i), 'Campus Prints')
+    await user.type(await screen.findByLabelText(/shop name/i), 'Campus Prints')
     await user.type(screen.getByLabelText(/owner name/i), 'Ravi Kumar')
     await user.type(screen.getByLabelText(/shop mobile/i), '9876543210')
     await user.type(screen.getByLabelText(/business email/i), 'shop@example.com')
@@ -385,7 +388,7 @@ describe('Authentication routes, validation, and role redirects', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     renderApp(['/forgot-password'])
-    await user.type(screen.getByLabelText(/email address/i), 'user@example.com')
+    await user.type(await screen.findByLabelText(/email address/i), 'user@example.com')
     await user.click(screen.getByRole('button', { name: /send reset link/i }))
 
     expect(

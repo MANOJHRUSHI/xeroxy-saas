@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { ApiError, ownerApi, plansApi } from '../../lib/api'
 import { formatCurrency } from '../../lib/jobValidation'
+import { formatPlanName } from '../../lib/planNames'
 import type {
   PublicPlanResponse,
   SubscriptionCheckoutResponse,
@@ -122,7 +123,9 @@ export function OwnerSubscriptionTab({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-control border border-surface-border bg-background p-3">
               <p className="text-xs text-ink-muted">Current plan</p>
-              <p className="text-sm font-bold text-ink">{subscription.plan_code}</p>
+              <p className="text-sm font-bold text-ink">
+                {formatPlanName(subscription.plan_code, subscription.plan?.name)}
+              </p>
             </div>
             <div className="rounded-control border border-surface-border bg-background p-3">
               <p className="text-xs text-ink-muted">Status</p>
@@ -156,8 +159,9 @@ export function OwnerSubscriptionTab({
             <Alert variant="info" title="Scheduled plan change">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  Your plan will switch to <strong>{subscription.next_plan_code}</strong> when the
-                  current period ends.
+                  Your plan will switch to{' '}
+                  <strong>{formatPlanName(subscription.next_plan_code)}</strong> when the current
+                  period ends.
                 </span>
                 {isOwner ? (
                   <Button
@@ -224,7 +228,9 @@ export function OwnerSubscriptionTab({
                   <div className="flex h-full flex-col justify-between space-y-4">
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <h4 className="text-base font-bold text-ink">{plan.name}</h4>
+                        <h4 className="text-base font-bold text-ink">
+                          {formatPlanName(plan.code, plan.name)}
+                        </h4>
                         <span className="rounded-full border border-primary-border bg-primary-soft px-2 py-0.5 text-[11px] font-semibold text-primary">
                           {plan.code}
                         </span>
