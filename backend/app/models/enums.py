@@ -22,6 +22,7 @@ class JobStatus(str, enum.Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
     NEEDS_MANUAL_CHECK = "NEEDS_MANUAL_CHECK"
 
 

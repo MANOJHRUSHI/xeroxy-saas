@@ -29,6 +29,8 @@ from app.services.upload_service import (
     parse_page_range,
 )
 
+OWNER_UNKNOWN_PAGES_NOTE = "pages not detected, check before accepting"
+
 ALLOWED_JOB_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
     JobStatus.PENDING: {JobStatus.ACCEPTED, JobStatus.REJECTED},
     JobStatus.ACCEPTED: {JobStatus.PRINTING},
@@ -152,14 +154,14 @@ def calculate_job_price(
     shop: Shop,
     pricing: ShopPricing,
     file_type: str,
-    total_pages: int,
+    total_pages: Optional[int],
     page_count_estimated: bool,
     page_range_spec: str,
     color_mode: ColorMode,
     duplex_mode: DuplexMode,
     paper_size: PaperSize,
     copies: int,
-) -> tuple[Decimal, int]:
+) -> tuple[Decimal, Optional[int]]:
     """Validate options against shop capabilities and calculate authoritative total amount."""
     validate_shop_capabilities_and_copies(
         shop=shop,
@@ -169,10 +171,19 @@ def calculate_job_price(
         copies=copies,
     )
 
+    if total_pages is None:
+        # Unknown page count (e.g. legacy DOC): never silently bill as 1 page or minimum order
+        return Decimal("0.00"), None
+
     if file_type == "pdf":
         selected_pages = parse_page_range(page_range_spec, total_pages)
         selected_count = len(selected_pages)
     else:
+        if page_range_spec.strip().upper() != "ALL":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Page range selection needs a PDF file.",
+            )
         selected_count = total_pages
 
     base_rate = pricing.color_per_page if color_mode == ColorMode.COLOR else pricing.bw_per_page
@@ -188,10 +199,7 @@ def calculate_job_price(
     copy_handling_fee = _q(pricing.copy_handling_fee * Decimal(copies))
 
     raw_total = _q(pages_subtotal + duplex_or_sided_fee + copy_handling_fee)
-    if file_type == "doc" and page_count_estimated:
-        final_amount = raw_total
-    else:
-        final_amount = _q(max(raw_total, _q(pricing.minimum_order_amount)))
+    final_amount = _q(max(raw_total, _q(pricing.minimum_order_amount)))
     return final_amount, selected_count
 
 
@@ -219,6 +227,8 @@ def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = N
         select(PrintJobItem).where(PrintJobItem.print_job_id == job.id)
     ).all()
     pages_status = "estimated" if job.page_count_estimated else "known"
+    has_unknown_pages = any(item.total_pdf_pages is None for item in items)
+    owner_note = OWNER_UNKNOWN_PAGES_NOTE if (job.page_count_estimated and has_unknown_pages) else None
     return PrintJobResponse(
         id=job.id,
         job_code=job.job_code,
@@ -229,6 +239,7 @@ def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = N
         total_amount=job.total_amount,
         currency=job.currency,
         notes=job.notes,
+        owner_note=owner_note,
         page_count_estimated=job.page_count_estimated,
         file_deleted=job.file_deleted,
         created_at=job.created_at,
@@ -323,6 +334,11 @@ def create_customer_print_job(
         )
         db.add(item)
 
+        log_msg = (
+            f"Customer submitted print job ({OWNER_UNKNOWN_PAGES_NOTE})."
+            if upload_info.total_pages is None
+            else "Customer submitted print job."
+        )
         db.add(
             PrintJobLog(
                 print_job_id=job.id,
@@ -330,7 +346,7 @@ def create_customer_print_job(
                 actor_id=str(customer.id),
                 previous_status=None,
                 new_status=JobStatus.PENDING.value,
-                message="Customer submitted print job.",
+                message=log_msg,
             )
         )
         record_audit(

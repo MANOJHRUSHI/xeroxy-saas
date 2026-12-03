@@ -16,7 +16,9 @@ from app.core.config import get_settings
 
 UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
 WORDS_PER_DOCX_PAGE = 500
+DOCX_STALE_DIFF_THRESHOLD = 0.30
 _PAGE_TOKEN_RE = re.compile(r"^\d+(-\d+)?$")
+_ALLOWED_RANGE_CHARS_RE = re.compile(r"^[0-9,\-\s]+$")
 
 PDF_MAGIC = b"%PDF-"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -59,7 +61,7 @@ class SavedUploadInfo:
     file_size_bytes: int
     sha256_hash: str
     file_type: str
-    total_pages: int
+    total_pages: Optional[int]
     page_count_estimated: bool
     expires_at: datetime
 
@@ -71,31 +73,38 @@ def sanitize_filename(name: Optional[str], fallback: str = "document") -> str:
 
 
 def _count_docx_pages(zf: zipfile.ZipFile) -> tuple[int, bool]:
-    """Read DOCX page count from docProps/app.xml, or estimate from word count (~500 words/page)."""
+    """
+    Read DOCX page count from docProps/app.xml and cross-check against word count (~500 words/page).
+    Marks estimated if app.xml is missing or differs from the word estimate by more than 30%.
+    """
+    doc_root = ET.fromstring(zf.read("word/document.xml"))
+    text = " ".join(doc_root.itertext())
+    word_count = len(text.split())
+    word_estimate = max(1, math.ceil(word_count / WORDS_PER_DOCX_PAGE))
+
     names = set(zf.namelist())
     if "docProps/app.xml" in names:
         try:
             app_root = ET.fromstring(zf.read("docProps/app.xml"))
             for elem in app_root.iter():
                 if elem.tag.split("}")[-1] == "Pages" and elem.text:
-                    pages_val = int(elem.text.strip())
-                    if pages_val >= 1:
-                        return pages_val, False
+                    meta_pages = int(elem.text.strip())
+                    if meta_pages >= 1:
+                        rel_diff = abs(meta_pages - word_estimate) / meta_pages
+                        if rel_diff > DOCX_STALE_DIFF_THRESHOLD:
+                            return word_estimate, True
+                        return meta_pages, False
         except (ET.ParseError, ValueError):
             pass
 
-    doc_root = ET.fromstring(zf.read("word/document.xml"))
-    text = " ".join(doc_root.itertext())
-    word_count = len(text.split())
-    estimated_pages = max(1, math.ceil(word_count / WORDS_PER_DOCX_PAGE))
-    return estimated_pages, True
+    return word_estimate, True
 
 
 def _verify_file_content(
     file_path: Path,
     expected_type: str,
     header_bytes: bytes,
-) -> tuple[int, bool]:
+) -> tuple[Optional[int], bool]:
     """Verify real file signature/structure. Returns (total_pages, page_count_estimated)."""
     if expected_type == "pdf":
         if not header_bytes.startswith(PDF_MAGIC):
@@ -147,8 +156,8 @@ def _verify_file_content(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid file signature. File is not a valid DOC document.",
             )
-        # Legacy binary .doc page counts are not reliably readable without external converters
-        return 1, True
+        # Legacy binary .doc page counts cannot be reliably detected without external converters
+        return None, True
 
     if expected_type == "docx":
         if not header_bytes.startswith(ZIP_MAGIC):
@@ -179,8 +188,12 @@ def _verify_file_content(
     )
 
 
-async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
-    """Validate extension, size, real content signature, and max pages; store with random filename."""
+async def validate_and_store_upload(
+    upload: UploadFile,
+    *,
+    page_range: Optional[str] = None,
+) -> SavedUploadInfo:
+    """Validate extension, page_range compatibility, size, real content signature, and max pages."""
     settings = get_settings()
     max_bytes = settings.max_upload_bytes
 
@@ -190,6 +203,13 @@ async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unsupported file type. Only PDF, DOC, DOCX, JPG, and PNG are allowed.",
+        )
+
+    cleaned_range = (page_range or "").strip()
+    if cleaned_range and cleaned_range.upper() != "ALL" and expected_type != "pdf":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Page range selection needs a PDF file and is not supported for DOCX, DOC, or image uploads.",
         )
 
     reported_size = getattr(upload, "size", None)
@@ -238,7 +258,7 @@ async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
             expected_type,
             bytes(header_buf),
         )
-        if total_pages > settings.max_pages_per_job:
+        if total_pages is not None and total_pages > settings.max_pages_per_job:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Document exceeds maximum allowed pages per job ({settings.max_pages_per_job}).",
@@ -265,7 +285,11 @@ async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
 
 
 def parse_page_range(spec: str, total_pages: int) -> list[int]:
-    """Parse and validate 1-indexed page range spec ('ALL' or '1-3, 5')."""
+    """
+    Parse and validate 1-indexed page range spec ('ALL' or '1-5,8,10-12').
+    Allows only digits, commas, dashes (plus optional whitespace), rejects empty segments,
+    reversed ranges, and out-of-bounds pages, and deduplicates overlapping ranges.
+    """
     cleaned = (spec or "").strip()
     if not cleaned:
         raise HTTPException(
@@ -275,19 +299,20 @@ def parse_page_range(spec: str, total_pages: int) -> list[int]:
     if cleaned.upper() == "ALL":
         return list(range(1, total_pages + 1))
 
-    selected: set[int] = set()
-    parts = [p.strip() for p in cleaned.split(",") if p.strip()]
-    if not parts:
+    if not _ALLOWED_RANGE_CHARS_RE.match(cleaned):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid page range format.",
+            detail="Invalid page range. Only digits, commas, and dashes are allowed.",
         )
 
-    for part in parts:
-        if not _PAGE_TOKEN_RE.match(part):
+    selected: set[int] = set()
+    raw_parts = cleaned.split(",")
+    for raw_part in raw_parts:
+        part = raw_part.strip()
+        if not part or not _PAGE_TOKEN_RE.match(part):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid page range segment '{part}'. Use numbers or ranges like '1-3,5'.",
+                detail=f"Invalid page range segment '{part}'. Use numbers or ranges like '1-5,8,10-12'.",
             )
         if "-" in part:
             start_str, end_str = part.split("-", 1)
@@ -295,7 +320,7 @@ def parse_page_range(spec: str, total_pages: int) -> list[int]:
             if start < 1 or end < 1 or start > end or end > total_pages:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Page range '{part}' is out of bounds for {total_pages}-page document.",
+                    detail=f"Page range '{part}' is out of bounds or reversed for {total_pages}-page document.",
                 )
             selected.update(range(start, end + 1))
         else:

@@ -57,6 +57,7 @@ class PrintJobResponse(BaseModel):
     total_amount: Decimal
     currency: str
     notes: Optional[str]
+    owner_note: Optional[str] = None
     page_count_estimated: bool
     file_deleted: bool
     created_at: datetime

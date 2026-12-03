@@ -133,6 +133,7 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "COMPLETED",
             "FAILED",
             "CANCELLED",
+            "EXPIRED",
             "NEEDS_MANUAL_CHECK",
         }
     finally:

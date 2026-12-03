@@ -65,7 +65,7 @@ async def create_customer_job_endpoint(
     )
 
     # 2. Validate and store file
-    upload_info = await validate_and_store_upload(file)
+    upload_info = await validate_and_store_upload(file, page_range=page_range)
 
     # 3. Persist job in DB; remove file if saving or DB write fails
     try:

@@ -42,10 +42,14 @@ def _make_doc_bytes() -> bytes:
 def _make_docx_bytes(
     *,
     metadata_pages: int | None = None,
-    word_count: int = 10,
+    word_count: int | None = None,
 ) -> bytes:
     buf = io.BytesIO()
-    words = " ".join(f"word{i}" for i in range(word_count))
+    if word_count is None:
+        effective_words = (metadata_pages * 450) if metadata_pages is not None else 10
+    else:
+        effective_words = word_count
+    words = " ".join(f"word{i}" for i in range(effective_words))
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("[Content_Types].xml", "<Types></Types>")
         zf.writestr(
@@ -340,7 +344,7 @@ def test_price_calculation_pdf_pages_and_non_pdf_unknown_pages(
         assert img_job["items"][0]["selected_pages"] == 1
         assert img_job["items"][0]["pages_status"] == "known"
 
-    # Old DOC (pages unreadable): estimated flag visible to owner & customer, priced using page count * copies (not minimum order 5.00)
+    # Old DOC (pages unknown): do NOT silently bill as 1 page; mark estimated and show owner note
     cust2 = _register_customer(client, idx=99)
     cust2_headers = {"Authorization": f"Bearer {cust2['access_token']}"}
     doc_res = client.post(
@@ -352,14 +356,16 @@ def test_price_calculation_pdf_pages_and_non_pdf_unknown_pages(
     assert doc_res.status_code == 201, doc_res.text
     doc_job = doc_res.json()
     assert doc_job["page_count_estimated"] is True
-    assert Decimal(doc_job["total_amount"]) == Decimal("10.50")  # (2.50 * 1 * 3) + (1.00 * 3)
+    assert Decimal(doc_job["total_amount"]) == Decimal("0.00")
     assert doc_job["items"][0]["pages_status"] == "estimated"
-    assert doc_job["items"][0]["total_pages"] == 1
+    assert doc_job["items"][0]["total_pages"] is None
+    assert doc_job["items"][0]["selected_pages"] is None
 
     owner_doc_view = client.get(f"/owner/jobs/{doc_job['id']}", headers=owner_headers)
     assert owner_doc_view.status_code == 200
     assert owner_doc_view.json()["page_count_estimated"] is True
     assert owner_doc_view.json()["items"][0]["pages_status"] == "estimated"
+    assert owner_doc_view.json()["owner_note"] == "pages not detected, check before accepting"
 
 
 def test_customer_isolation_and_cancel_rules(client: TestClient) -> None:
@@ -609,6 +615,7 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
     from app.scripts.cleanup_files import cleanup_expired_files
 
     monkeypatch.setenv("FILE_RETENTION_DAYS", "7")
+    monkeypatch.setenv("PENDING_JOB_EXPIRY_HOURS", "24")
     get_settings.cache_clear()
 
     shop = _register_shop(client, idx=9)
@@ -616,7 +623,7 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
     cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
     owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
 
-    # Completed job older than 7 days -> should be cleaned up
+    # 1. Completed job older than 7 days -> cleaned up
     j_old = client.post(
         "/customer/jobs",
         headers=cust_headers,
@@ -633,15 +640,39 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
             == 200
         )
 
-    # Pending job past expires_at -> should be cleaned up
-    j_exp = client.post(
+    # 2. Fresh PENDING job even with past item expires_at -> MUST keep file & stay PENDING
+    j_pending_fresh = client.post(
         "/customer/jobs",
         headers=cust_headers,
         data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
-        files={"file": ("expired.pdf", _make_pdf_bytes(1), "application/pdf")},
+        files={"file": ("pending_fresh.pdf", _make_pdf_bytes(1), "application/pdf")},
     ).json()
 
-    # Recent completed job -> should NOT be cleaned up
+    # 3. Stale PENDING job older than PENDING_JOB_EXPIRY_HOURS (24h) -> marked EXPIRED, then file deleted
+    j_pending_stale = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("pending_stale.pdf", _make_pdf_bytes(1), "application/pdf")},
+    ).json()
+
+    # 4. Active ACCEPTED / PRINTING / READY jobs even with past expires_at -> MUST keep files
+    j_active = client.post(
+        "/customer/jobs",
+        headers=cust_headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={"file": ("active_printing.pdf", _make_pdf_bytes(1), "application/pdf")},
+    ).json()
+    assert (
+        client.patch(
+            f"/owner/jobs/{j_active['id']}/status",
+            headers=owner_headers,
+            json={"status": "ACCEPTED"},
+        ).status_code
+        == 200
+    )
+
+    # 5. Recent completed job -> should NOT be cleaned up
     j_fresh = client.post(
         "/customer/jobs",
         headers=cust_headers,
@@ -661,28 +692,66 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
     with db_session_factory() as db:
         old_job = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(j_old["id"])))
         old_job.updated_at = datetime.now(timezone.utc) - timedelta(days=8)
-        exp_item = db.scalar(select(PrintJobItem).where(PrintJobItem.print_job_id == uuid.UUID(j_exp["id"])))
-        exp_item.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+
+        pf_item = db.scalar(select(PrintJobItem).where(PrintJobItem.print_job_id == uuid.UUID(j_pending_fresh["id"])))
+        pf_item.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+
+        ps_job = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(j_pending_stale["id"])))
+        ps_job.created_at = datetime.now(timezone.utc) - timedelta(hours=25)
+
+        act_item = db.scalar(select(PrintJobItem).where(PrintJobItem.print_job_id == uuid.UUID(j_active["id"])))
+        act_item.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+
         old_path = Path(
             db.scalar(select(PrintJobItem.storage_path).where(PrintJobItem.print_job_id == uuid.UUID(j_old["id"])))
         )
-        exp_path = Path(exp_item.storage_path)
+        pf_path = Path(pf_item.storage_path)
+        ps_path = Path(
+            db.scalar(select(PrintJobItem.storage_path).where(PrintJobItem.print_job_id == uuid.UUID(j_pending_stale["id"])))
+        )
+        act_path = Path(act_item.storage_path)
         fresh_path = Path(
             db.scalar(select(PrintJobItem.storage_path).where(PrintJobItem.print_job_id == uuid.UUID(j_fresh["id"])))
         )
         db.commit()
 
-    # First run cleans up j_old and j_exp, keeps j_fresh
+    # First run cleans up j_old and j_pending_stale (marking EXPIRED), keeps j_pending_fresh, j_active, j_fresh
     with db_session_factory() as db:
         deleted_count = cleanup_expired_files(db)
         assert deleted_count == 2
 
     assert not old_path.exists()
-    assert not exp_path.exists()
+    assert not ps_path.exists()
+    assert pf_path.exists()
+    assert act_path.exists()
     assert fresh_path.exists()
+
     assert client.get(f"/owner/jobs/{j_old['id']}/file", headers=owner_headers).status_code == 410
-    assert client.get(f"/owner/jobs/{j_exp['id']}/file", headers=owner_headers).status_code == 410
+    assert client.get(f"/owner/jobs/{j_pending_stale['id']}/file", headers=owner_headers).status_code == 410
+    assert client.get(f"/owner/jobs/{j_pending_fresh['id']}/file", headers=owner_headers).status_code == 200
+    assert client.get(f"/owner/jobs/{j_active['id']}/file", headers=owner_headers).status_code == 200
     assert client.get(f"/owner/jobs/{j_fresh['id']}/file", headers=owner_headers).status_code == 200
+
+    # Customer sees stale pending job as EXPIRED; owner cannot accept EXPIRED job (400)
+    cust_stale = client.get(f"/customer/jobs/{j_pending_stale['id']}", headers=cust_headers)
+    assert cust_stale.status_code == 200
+    assert cust_stale.json()["status"] == JobStatus.EXPIRED.value
+    assert cust_stale.json()["file_deleted"] is True
+
+    accept_expired = client.patch(
+        f"/owner/jobs/{j_pending_stale['id']}/status",
+        headers=owner_headers,
+        json={"status": "ACCEPTED"},
+    )
+    assert accept_expired.status_code == 400
+
+    # Pending fresh job is still PENDING and can still be accepted by owner (not stuck!)
+    accept_fresh = client.patch(
+        f"/owner/jobs/{j_pending_fresh['id']}/status",
+        headers=owner_headers,
+        json={"status": "ACCEPTED"},
+    )
+    assert accept_fresh.status_code == 200
 
     # Second run is idempotent (deletes 0)
     with db_session_factory() as db:
@@ -783,3 +852,94 @@ def test_upload_order_leaves_no_orphan_file_and_enforces_limits(
             files={"file": ("dbfail.pdf", _make_pdf_bytes(1), "application/pdf")},
         )
     assert len(list(uploads_dir.iterdir())) == 5
+
+
+def test_page_range_validation_and_docx_stale_metadata(client: TestClient) -> None:
+    shop = _register_shop(client, idx=11)
+    cust = _register_customer(client, idx=10)
+    headers = {"Authorization": f"Bearer {cust['access_token']}"}
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+
+    # Set bw_per_page=2.00, minimum_order_amount=1.00 so page range arithmetic is exact
+    assert (
+        client.put(
+            "/owner/pricing",
+            headers=owner_headers,
+            json={"bw_per_page": "2.00", "minimum_order_amount": "1.00"},
+        ).status_code
+        == 200
+    )
+
+    # Valid multi-segment range with overlap: "1-5,3-6,8,10-12" on a 12-page PDF
+    # Unique pages = {1,2,3,4,5,6,8,10,11,12} -> 10 pages * 2.00 = 20.00
+    valid_range = client.post(
+        "/customer/jobs",
+        headers=headers,
+        data={
+            "shop_code": shop["shop_code"],
+            "copies": "1",
+            "color_mode": "BW",
+            "page_range": "1-5,3-6,8,10-12",
+        },
+        files={"file": ("manual.pdf", _make_pdf_bytes(12), "application/pdf")},
+    )
+    assert valid_range.status_code == 201, valid_range.text
+    assert valid_range.json()["items"][0]["selected_pages"] == 10
+    assert Decimal(valid_range.json()["total_amount"]) == Decimal("20.00")
+
+    # Invalid ranges -> 400
+    for bad_range in (",", "1,,2", "1,", "5-2", "1-2-3", "1,a", "0-2", "1-15", "13"):
+        bad_res = client.post(
+            "/customer/jobs",
+            headers=headers,
+            data={
+                "shop_code": shop["shop_code"],
+                "copies": "1",
+                "color_mode": "BW",
+                "page_range": bad_range,
+            },
+            files={"file": ("manual.pdf", _make_pdf_bytes(12), "application/pdf")},
+        )
+        assert bad_res.status_code == 400, f"Expected 400 for range {bad_range!r}, got {bad_res.status_code}"
+
+    client.app.state.limiter._storage.reset()
+
+    # page_range sent on DOCX, image, or DOC -> 400 (range needs a PDF)
+    for filename, payload, mime in [
+        ("doc.docx", _make_docx_bytes(metadata_pages=3), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        ("img.png", _make_png_bytes(), "image/png"),
+        ("old.doc", _make_doc_bytes(), "application/msword"),
+    ]:
+        non_pdf_range = client.post(
+            "/customer/jobs",
+            headers=headers,
+            data={
+                "shop_code": shop["shop_code"],
+                "copies": "1",
+                "color_mode": "BW",
+                "page_range": "1-2",
+            },
+            files={"file": (filename, payload, mime)},
+        )
+        assert non_pdf_range.status_code == 400, f"Expected 400 for {filename} with range"
+        assert "pdf" in non_pdf_range.json()["detail"].lower()
+
+    # Stale DOCX app.xml (<Pages>1</Pages> while document has 2500 words -> 5 estimated pages, >30% diff)
+    stale_docx = client.post(
+        "/customer/jobs",
+        headers=headers,
+        data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
+        files={
+            "file": (
+                "stale.docx",
+                _make_docx_bytes(metadata_pages=1, word_count=2500),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert stale_docx.status_code == 201, stale_docx.text
+    stale_data = stale_docx.json()
+    assert stale_data["page_count_estimated"] is True
+    assert stale_data["items"][0]["total_pages"] == 5
+    assert stale_data["items"][0]["pages_status"] == "estimated"
+    assert Decimal(stale_data["total_amount"]) == Decimal("10.00")
