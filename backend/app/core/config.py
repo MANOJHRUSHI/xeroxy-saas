@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     max_pages_per_job: int = Field(default=500, ge=1)
     rate_limit_enabled: bool = True
     trusted_proxy_count: int = Field(default=0, ge=0)
+    payments_provider: str = "demo"
+    allow_demo_payments: bool = False
 
     # Email service settings (SMTP or HTTP API)
     email_from: str = "no-reply@xeroxy.local"
@@ -62,6 +64,16 @@ class Settings(BaseSettings):
         if not isinstance(value, str) or not value.strip():
             return "development"
         return value.strip().lower()
+
+    @field_validator("payments_provider", mode="before")
+    @classmethod
+    def normalize_payments_provider(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "demo"
+        normalized = value.strip().lower()
+        if normalized not in {"demo", "razorpay"}:
+            raise ValueError("PAYMENTS_PROVIDER must be 'demo' or 'razorpay'.")
+        return normalized
 
     @field_validator("frontend_base_url", mode="before")
     @classmethod
@@ -130,6 +142,12 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Refusing to start in production: BOOTSTRAP_ADMIN_PASSWORD must be "
                 "explicitly configured via environment variable (no default exists)."
+            )
+
+        if self.payments_provider == "demo" and not self.allow_demo_payments:
+            raise ValueError(
+                "Refusing to start in production: PAYMENTS_PROVIDER=demo is forbidden "
+                "unless ALLOW_DEMO_PAYMENTS=true is set explicitly."
             )
 
         return self

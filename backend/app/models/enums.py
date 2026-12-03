@@ -55,6 +55,8 @@ class OrderStatus(str, enum.Enum):
 
 class PaymentMode(str, enum.Enum):
     DEMO = "DEMO"
+    RAZORPAY = "RAZORPAY"
+    CASH = "CASH"
 
 
 class PaymentStatus(str, enum.Enum):
@@ -63,6 +65,13 @@ class PaymentStatus(str, enum.Enum):
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
     REFUND_PENDING = "REFUND_PENDING"
+
+
+class RefundStatus(str, enum.Enum):
+    REQUESTED = "REQUESTED"
+    DEMO_REFUNDED = "DEMO_REFUNDED"
+    REFUNDED = "REFUNDED"
+    FAILED = "FAILED"
 
 
 class SubscriptionStatus(str, enum.Enum):

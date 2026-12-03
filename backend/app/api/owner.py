@@ -13,6 +13,7 @@ from app.models.enums import JobStatus, UserRole
 from app.models.shop import QRCode, Shop, ShopPricing, ShopStaff, Subscription
 from app.models.user import User
 from app.schemas.jobs import JobStatusUpdateRequest, PrintJobResponse
+from app.schemas.payments import JobQuoteRequest, OwnerPaymentResponse
 from app.schemas.owner import (
     PricingResponse,
     PricingUpdateRequest,
@@ -26,11 +27,14 @@ from app.schemas.owner import (
 from app.services.audit_service import record_audit
 from app.services.auth_service import create_staff_account
 from app.services.job_service import (
+    _build_job_response,
     get_shop_job,
     list_shop_jobs,
+    quote_shop_job,
     resolve_shop_job_file,
     update_shop_job_status,
 )
+from app.services.payment_service import list_shop_payments, mark_job_cash_paid
 from app.services.qr_service import build_shop_customer_url
 
 router = APIRouter(prefix="/owner", tags=["Shop Owner & Staff"])
@@ -54,6 +58,7 @@ def get_owner_shop(
         supports_a3=shop.supports_a3,
         supports_color=shop.supports_color,
         supports_duplex=shop.supports_duplex,
+        allow_cash=shop.allow_cash,
         qr_target_url=qr.target_url if qr else build_shop_customer_url(shop.shop_code),
         pricing=PricingResponse.model_validate(pricing) if pricing else None,
         created_at=shop.created_at,
@@ -327,3 +332,50 @@ def download_owner_job_file(
         media_type=media_type,
         filename=original_filename,
     )
+
+
+@router.patch("/jobs/{job_id}/quote", response_model=PrintJobResponse)
+def patch_owner_job_quote(
+    request: Request,
+    job_id: uuid.UUID,
+    payload: JobQuoteRequest,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER, UserRole.STAFF)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> PrintJobResponse:
+    return quote_shop_job(
+        db,
+        user=current_user,
+        shop=shop,
+        job_id=job_id,
+        total_pages=payload.total_pages,
+        total_amount=payload.total_amount,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.patch("/jobs/{job_id}/mark-cash-paid", response_model=PrintJobResponse)
+def patch_owner_job_mark_cash_paid(
+    request: Request,
+    job_id: uuid.UUID,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER, UserRole.STAFF)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> PrintJobResponse:
+    job = mark_job_cash_paid(
+        db,
+        user=current_user,
+        shop=shop,
+        job_id=job_id,
+        ip_address=get_client_ip(request),
+    )
+    return _build_job_response(db, job, shop_code=shop.shop_code)
+
+
+@router.get("/payments", response_model=list[OwnerPaymentResponse])
+def get_owner_payments(
+    _: User = Depends(require_roles(UserRole.SHOP_OWNER, UserRole.STAFF)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> list[OwnerPaymentResponse]:
+    return list_shop_payments(db, shop=shop)

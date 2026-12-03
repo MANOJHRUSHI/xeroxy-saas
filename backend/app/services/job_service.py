@@ -23,6 +23,7 @@ from app.models.shop import Shop, ShopPricing, Subscription
 from app.models.user import User
 from app.schemas.jobs import PrintJobItemResponse, PrintJobResponse
 from app.services.audit_service import record_audit
+from app.services.payment_service import ensure_job_has_known_price_or_pages, refund_paid_job_on_reject
 from app.services.upload_service import (
     TYPE_MEDIA_TYPE,
     SavedUploadInfo,
@@ -32,7 +33,8 @@ from app.services.upload_service import (
 OWNER_UNKNOWN_PAGES_NOTE = "pages not detected, check before accepting"
 
 ALLOWED_JOB_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
-    JobStatus.PENDING: {JobStatus.ACCEPTED, JobStatus.REJECTED},
+    JobStatus.PENDING: {JobStatus.REJECTED},
+    JobStatus.PAID: {JobStatus.ACCEPTED, JobStatus.REJECTED},
     JobStatus.ACCEPTED: {JobStatus.PRINTING},
     JobStatus.PRINTING: {JobStatus.READY},
     JobStatus.READY: {JobStatus.COMPLETED},
@@ -473,9 +475,20 @@ def update_shop_job_status(
             detail=f"Invalid job status transition from {job.status.value} to {new_status.value}.",
         )
 
+    if new_status == JobStatus.ACCEPTED:
+        ensure_job_has_known_price_or_pages(db, job)
+
     prev = job.status.value
     job.status = new_status
     if new_status == JobStatus.REJECTED:
+        if prev == JobStatus.PAID.value:
+            refund_paid_job_on_reject(
+                db,
+                job=job,
+                reason=message,
+                user=user,
+                ip_address=ip_address,
+            )
         _delete_job_files(db, job)
 
     actor_type = ActorType.SHOP_OWNER if user.role == UserRole.SHOP_OWNER else ActorType.STAFF
@@ -533,3 +546,99 @@ def resolve_shop_job_file(
 
     media_type = TYPE_MEDIA_TYPE.get(file_path.suffix.lower(), "application/octet-stream")
     return file_path, media_type, item.original_filename
+
+
+def quote_shop_job(
+    db: Session,
+    *,
+    user: User,
+    shop: Shop,
+    job_id: uuid.UUID,
+    total_pages: Optional[int] = None,
+    total_amount: Optional[Decimal] = None,
+    ip_address: Optional[str] = None,
+) -> PrintJobResponse:
+    """Set authoritative page count and/or price on an unquoted PENDING job."""
+    if total_pages is None and total_amount is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide total_pages or total_amount.",
+        )
+
+    job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+
+    if job.status != JobStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Only PENDING jobs can be quoted (current status: {job.status.value}).",
+        )
+
+    max_pages = get_settings().max_pages_per_job
+    if total_pages is not None and total_pages > max_pages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Page count exceeds maximum allowed ({max_pages} pages per job).",
+        )
+
+    items = db.scalars(select(PrintJobItem).where(PrintJobItem.print_job_id == job.id)).all()
+    if total_pages is not None:
+        pricing = db.scalar(select(ShopPricing).where(ShopPricing.shop_id == shop.id))
+        if not pricing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop pricing not found.")
+
+        computed_total = Decimal("0.00")
+        for item in items:
+            item.total_pdf_pages = total_pages
+            file_type = Path(item.storage_path).suffix.lstrip(".").lower()
+            item_amount, selected_count = calculate_job_price(
+                shop=shop,
+                pricing=pricing,
+                file_type=file_type,
+                total_pages=total_pages,
+                page_count_estimated=False,
+                page_range_spec=item.page_range_spec,
+                color_mode=item.color_mode,
+                duplex_mode=item.duplex_mode,
+                paper_size=item.paper_size,
+                copies=item.copies,
+            )
+            item.selected_page_count = selected_count
+            item.calculated_price = item_amount
+            computed_total = _q(computed_total + item_amount)
+
+        job.page_count_estimated = False
+        if total_amount is None:
+            job.total_amount = computed_total
+
+    if total_amount is not None:
+        final_amount = _q(total_amount)
+        job.total_amount = final_amount
+        if len(items) == 1:
+            items[0].calculated_price = final_amount
+
+    actor_type = ActorType.SHOP_OWNER if user.role == UserRole.SHOP_OWNER else ActorType.STAFF
+    db.add(
+        PrintJobLog(
+            print_job_id=job.id,
+            actor_type=actor_type,
+            actor_id=str(user.id),
+            previous_status=job.status.value,
+            new_status=job.status.value,
+            message=f"Owner set job quote (pages={total_pages}, amount={job.total_amount}).",
+        )
+    )
+    record_audit(
+        db,
+        action="SHOP_JOB_QUOTED",
+        resource_type="print_job",
+        resource_id=str(job.id),
+        user_id=user.id,
+        shop_id=shop.id,
+        ip_address=ip_address,
+        metadata={"total_pages": total_pages, "total_amount": str(job.total_amount)},
+    )
+    db.commit()
+    db.refresh(job)
+    return _build_job_response(db, job, shop_code=shop.shop_code)

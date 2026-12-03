@@ -44,6 +44,7 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "print_job_logs",
             "payments",
             "payment_events",
+            "refunds",
             "audit_logs",
             "subscriptions",
             "plans",
@@ -61,6 +62,7 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "print_jobs",
             "print_job_items",
             "payments",
+            "refunds",
             "audit_logs",
             "subscriptions",
         }

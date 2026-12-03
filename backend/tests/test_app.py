@@ -48,6 +48,7 @@ def test_app_boots_health_and_production_secret_check() -> None:
         app_env="production",
         jwt_secret_key="a" * 32,
         bootstrap_admin_password="strong-admin-password-value",
+        payments_provider="razorpay",
         cors_origins="https://app.xeroxy.example,https://admin.xeroxy.example",
     )
     prod_app = create_app(prod_settings)

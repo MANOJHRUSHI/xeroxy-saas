@@ -103,6 +103,17 @@ def _register_customer(client: TestClient, *, idx: int) -> dict:
     return res.json()
 
 
+def _pay_job_demo(client: TestClient, headers: dict, job_id: str) -> None:
+    pay_res = client.post(f"/customer/jobs/{job_id}/pay", headers=headers)
+    assert pay_res.status_code == 200, pay_res.text
+    confirm_res = client.post(
+        "/customer/payments/demo-confirm",
+        headers=headers,
+        json={"provider_order_id": pay_res.json()["provider_order_id"]},
+    )
+    assert confirm_res.status_code == 200, confirm_res.text
+
+
 def test_public_shop_lookup_hides_private_fields_and_blocks_inactive_or_expired(
     client: TestClient,
     db_session_factory: sessionmaker[Session],
@@ -406,7 +417,8 @@ def test_customer_isolation_and_cancel_rules(client: TestClient) -> None:
     # Cannot cancel again once no longer PENDING
     assert client.post(f"/customer/jobs/{job_a['id']}/cancel", headers=headers_a).status_code == 400
 
-    # Once owner accepts job_b, Customer B cannot cancel it
+    # Once paid and owner accepts job_b, Customer B cannot cancel it
+    _pay_job_demo(client, headers_b, job_b["id"])
     assert (
         client.patch(
             f"/owner/jobs/{job_b['id']}/status",
@@ -487,7 +499,8 @@ def test_owner_and_staff_job_isolation_transitions_file_download_and_active_guar
     assert client.patch(f"/owner/jobs/{job_a['id']}/status", headers=headers_a, json={"status": "PRINTING"}).status_code == 400
     assert client.patch(f"/owner/jobs/{job_a['id']}/status", headers=headers_a, json={"status": "COMPLETED"}).status_code == 400
 
-    # Valid transition path: PENDING -> ACCEPTED -> PRINTING -> READY -> COMPLETED
+    # Pay job_a, then valid transition path: PAID -> ACCEPTED -> PRINTING -> READY -> COMPLETED
+    _pay_job_demo(client, cust_headers, job_a["id"])
     for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
         step = client.patch(
             f"/owner/jobs/{job_a['id']}/status",
@@ -630,6 +643,7 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
         data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
         files={"file": ("old_done.pdf", _make_pdf_bytes(1), "application/pdf")},
     ).json()
+    _pay_job_demo(client, cust_headers, j_old["id"])
     for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
         assert (
             client.patch(
@@ -663,6 +677,7 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
         data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
         files={"file": ("active_printing.pdf", _make_pdf_bytes(1), "application/pdf")},
     ).json()
+    _pay_job_demo(client, cust_headers, j_active["id"])
     assert (
         client.patch(
             f"/owner/jobs/{j_active['id']}/status",
@@ -679,6 +694,7 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
         data={"shop_code": shop["shop_code"], "copies": "1", "color_mode": "BW"},
         files={"file": ("fresh_done.pdf", _make_pdf_bytes(1), "application/pdf")},
     ).json()
+    _pay_job_demo(client, cust_headers, j_fresh["id"])
     for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
         assert (
             client.patch(
@@ -745,7 +761,8 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
     )
     assert accept_expired.status_code == 400
 
-    # Pending fresh job is still PENDING and can still be accepted by owner (not stuck!)
+    # Pending fresh job is still PENDING and can be paid & accepted by owner (not stuck!)
+    _pay_job_demo(client, cust_headers, j_pending_fresh["id"])
     accept_fresh = client.patch(
         f"/owner/jobs/{j_pending_fresh['id']}/status",
         headers=owner_headers,

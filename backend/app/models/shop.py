@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -36,6 +37,7 @@ class Shop(Base, TimestampMixin):
     supports_a3: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     supports_color: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     supports_duplex: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    allow_cash: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
 
     owner = relationship("User", back_populates="owned_shops", foreign_keys=[owner_id])
     pricing = relationship("ShopPricing", back_populates="shop", uselist=False, cascade="all, delete-orphan")

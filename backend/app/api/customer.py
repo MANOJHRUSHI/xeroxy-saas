@@ -10,12 +10,22 @@ from app.db.session import get_db
 from app.models.enums import ColorMode, DuplexMode, PaperSize, UserRole
 from app.models.user import User
 from app.schemas.jobs import PrintJobResponse
+from app.schemas.payments import (
+    DemoPaymentConfirmRequest,
+    DemoPaymentFailRequest,
+    PayJobResponse,
+)
 from app.services.job_service import (
     cancel_customer_job,
     check_customer_can_create_job,
     create_customer_print_job,
     get_customer_job,
     list_customer_jobs,
+)
+from app.services.payment_service import (
+    confirm_demo_payment,
+    create_or_reuse_job_payment,
+    fail_demo_payment,
 )
 from app.services.upload_service import validate_and_store_upload
 
@@ -116,5 +126,50 @@ def cancel_customer_job_endpoint(
         db,
         customer=current_user,
         job_id=job_id,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/jobs/{job_id}/pay", response_model=PayJobResponse)
+def pay_customer_job_endpoint(
+    request: Request,
+    job_id: uuid.UUID,
+    current_user: User = Depends(require_roles(UserRole.CUSTOMER)),
+    db: Session = Depends(get_db),
+) -> PayJobResponse:
+    return create_or_reuse_job_payment(
+        db,
+        customer=current_user,
+        job_id=job_id,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/payments/demo-confirm", response_model=PayJobResponse)
+def demo_confirm_payment_endpoint(
+    request: Request,
+    payload: DemoPaymentConfirmRequest,
+    current_user: User = Depends(require_roles(UserRole.CUSTOMER)),
+    db: Session = Depends(get_db),
+) -> PayJobResponse:
+    return confirm_demo_payment(
+        db,
+        customer=current_user,
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/payments/demo-fail", response_model=PayJobResponse)
+def demo_fail_payment_endpoint(
+    request: Request,
+    payload: DemoPaymentFailRequest,
+    current_user: User = Depends(require_roles(UserRole.CUSTOMER)),
+    db: Session = Depends(get_db),
+) -> PayJobResponse:
+    return fail_demo_payment(
+        db,
+        customer=current_user,
+        payload=payload,
         ip_address=get_client_ip(request),
     )

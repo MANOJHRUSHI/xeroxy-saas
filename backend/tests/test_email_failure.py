@@ -19,6 +19,7 @@ def test_production_email_failure_logs_failed_row_and_does_not_leak_error(
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET_KEY", "prod-secret-key-at-least-32-chars-long")
     monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "ProdBootstrapAdmin123!")
+    monkeypatch.setenv("PAYMENTS_PROVIDER", "razorpay")
     monkeypatch.setenv("SMTP_HOST", "smtp.internal.test")
     get_settings.cache_clear()
 

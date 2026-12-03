@@ -52,6 +52,7 @@ class ShopDetailResponse(BaseModel):
     supports_a3: bool
     supports_color: bool
     supports_duplex: bool
+    allow_cash: bool = False
     qr_target_url: Optional[str] = None
     pricing: Optional[PricingResponse] = None
     created_at: datetime
@@ -64,6 +65,7 @@ class ShopUpdateRequest(BaseModel):
     supports_a3: Optional[bool] = None
     supports_color: Optional[bool] = None
     supports_duplex: Optional[bool] = None
+    allow_cash: Optional[bool] = None
 
 
 class StaffCreateRequest(BaseModel):
