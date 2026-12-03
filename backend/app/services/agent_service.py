@@ -22,6 +22,7 @@ from app.models.user import User
 from app.schemas.agent import (
     AgentHeartbeatRequest,
     AgentHeartbeatResponse,
+    AgentJobFileResponse,
     AgentJobItemResponse,
     AgentJobResultRequest,
     AgentJobResultResponse,
@@ -245,7 +246,7 @@ def record_agent_heartbeat(
 
 
 def _release_expired_claims(db: Session, *, shop: Shop, now: datetime) -> None:
-    """Lazily return expired PRINTING claims in this shop back to ACCEPTED."""
+    """Lazily count expired PRINTING claims toward retry_count and fail or re-queue them."""
     stale_jobs = db.scalars(
         select(PrintJob)
         .where(
@@ -259,19 +260,38 @@ def _release_expired_claims(db: Session, *, shop: Shop, now: datetime) -> None:
     if not stale_jobs:
         return
 
+    max_retries = get_settings().max_print_retries
     for job in stale_jobs:
-        job.status = JobStatus.ACCEPTED
-        job.claimed_by_device_id = None
+        job.retry_count += 1
         job.locked_at = None
         job.lock_expires_at = None
+        if job.retry_count >= max_retries:
+            job.status = JobStatus.FAILED
+            job.failure_reason = "agent did not finish"
+            new_status = JobStatus.FAILED.value
+            log_msg = f"Print claim timed out (attempt {job.retry_count}/{max_retries}); marked FAILED: agent did not finish."
+            record_audit(
+                db,
+                action="AGENT_JOB_CLAIM_TIMEOUT_FAILED",
+                resource_type="print_job",
+                resource_id=str(job.id),
+                shop_id=shop.id,
+                metadata={"retry_count": job.retry_count, "failure_reason": job.failure_reason},
+            )
+        else:
+            job.status = JobStatus.ACCEPTED
+            job.claimed_by_device_id = None
+            new_status = JobStatus.ACCEPTED.value
+            log_msg = f"Print claim timed out (attempt {job.retry_count}/{max_retries}); returned to ACCEPTED queue."
+
         db.add(
             PrintJobLog(
                 print_job_id=job.id,
                 actor_type=ActorType.SYSTEM,
                 actor_id="claim_timeout",
                 previous_status=JobStatus.PRINTING.value,
-                new_status=JobStatus.ACCEPTED.value,
-                message="Print claim timed out; returned to ACCEPTED queue.",
+                new_status=new_status,
+                message=log_msg,
             )
         )
     db.commit()
@@ -343,13 +363,32 @@ def claim_next_agent_job(
 
             job = db.scalar(select(PrintJob).where(PrintJob.id == candidate_id))
             items = db.scalars(
-                select(PrintJobItem).where(PrintJobItem.print_job_id == candidate_id)
+                select(PrintJobItem)
+                .where(PrintJobItem.print_job_id == candidate_id)
+                .order_by(PrintJobItem.created_at.asc(), PrintJobItem.id.asc())
             ).all()
             if not job or not items:
                 return None
 
             first = items[0]
-            download_path = f"/agent/jobs/{job.id}/file"
+            download_path = f"/agent/jobs/{job.id}/files/{first.id}"
+            files = [
+                AgentJobFileResponse(
+                    id=item.id,
+                    name=item.original_filename,
+                    page_count=item.selected_page_count if item.selected_page_count is not None else item.total_pdf_pages,
+                    total_pages=item.total_pdf_pages,
+                    selected_pages=item.selected_page_count,
+                    copies=item.copies,
+                    color_mode=item.color_mode,
+                    duplex_mode=item.duplex_mode,
+                    paper_size=item.paper_size,
+                    page_range=item.page_range_spec,
+                    download_path=f"/agent/jobs/{job.id}/files/{item.id}",
+                    download_url=f"/agent/jobs/{job.id}/files/{item.id}",
+                )
+                for item in items
+            ]
             return AgentNextJobResponse(
                 job_id=job.id,
                 job_code=job.job_code,
@@ -364,6 +403,7 @@ def claim_next_agent_job(
                 retry_count=job.retry_count,
                 locked_at=job.locked_at or now,
                 lock_expires_at=job.lock_expires_at or lock_expires_at,
+                files=files,
                 items=[
                     AgentJobItemResponse(
                         id=item.id,
@@ -392,6 +432,7 @@ def resolve_agent_job_file(
     device: Device,
     shop: Shop,
     job_id: uuid.UUID,
+    item_id: Optional[uuid.UUID] = None,
 ) -> tuple[Path, str, str]:
     job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
     if not job:
@@ -406,10 +447,16 @@ def resolve_agent_job_file(
     if job.file_deleted:
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="Job file has been deleted.")
 
-    item = db.scalar(
-        select(PrintJobItem).where(PrintJobItem.print_job_id == job.id, PrintJobItem.shop_id == shop.id)
-    )
-    if not item or item.file_deleted_at is not None:
+    stmt = select(PrintJobItem).where(PrintJobItem.print_job_id == job.id, PrintJobItem.shop_id == shop.id)
+    if item_id is not None:
+        stmt = stmt.where(PrintJobItem.id == item_id)
+    else:
+        stmt = stmt.order_by(PrintJobItem.created_at.asc(), PrintJobItem.id.asc())
+
+    item = db.scalar(stmt)
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file item not found.")
+    if item.file_deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="Job file has been deleted.")
 
     uploads_root = get_settings().uploads_dir.resolve()

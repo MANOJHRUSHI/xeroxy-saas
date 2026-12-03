@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
 import io
 import uuid
 
@@ -11,8 +13,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.models.device import Device
-from app.models.enums import JobStatus, SubscriptionStatus
-from app.models.job import PrintJob
+from app.models.enums import ColorMode, DuplexMode, JobStatus, PaperSize, SubscriptionStatus
+from app.models.job import PrintJob, PrintJobItem
 from app.models.shop import Subscription
 
 
@@ -353,15 +355,16 @@ def test_claim_timeout_reset_and_retry_limit_to_failed_with_owner_reason(
         row.lock_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         db.commit()
 
-    # Device 2 calls jobs/next -> stale lock resets lazily and Device 2 claims the job
+    # Device 2 calls jobs/next -> stale lock resets lazily (counts as retry #1) and Device 2 claims the job
     c2 = client.get("/agent/jobs/next", headers=h2)
     assert c2.status_code == 200
     assert c2.json() is not None and c2.json()["job_id"] == job["id"]
+    assert c2.json()["retry_count"] == 1
 
-    # Fail up to MAX_PRINT_RETRIES (3): first 2 failures return job to ACCEPTED, 3rd marks FAILED with reason
+    # Fail remaining attempts up to MAX_PRINT_RETRIES (3): retry #2 returns ACCEPTED, retry #3 marks FAILED
     max_retries = get_settings().max_print_retries
     assert max_retries == 3
-    for attempt in range(1, max_retries):
+    for attempt in range(2, max_retries):
         fail_res = client.post(
             f"/agent/jobs/{job['id']}/result",
             headers=h2,
@@ -399,3 +402,192 @@ def test_claim_timeout_reset_and_retry_limit_to_failed_with_owner_reason(
     assert owner_job.json()["status"] == JobStatus.FAILED.value
     assert owner_job.json()["failure_reason"] == "Fuser overheating"
     assert client.get("/agent/jobs/next", headers=h1).json() is None
+
+
+def test_claim_timeout_exhausts_retries_and_fails_with_agent_did_not_finish(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=7)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    cust = _register_customer(client, idx=4)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    job = _create_paid_job(
+        client, shop_code=shop["shop_code"], cust_headers=cust_headers, owner_headers=owner_headers, accept=True
+    )
+    _, token = _pair_device(client, owner_headers=owner_headers, name="Timeout PC")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    max_retries = get_settings().max_print_retries
+    assert max_retries == 3
+
+    # Claim and time out MAX_PRINT_RETRIES times
+    for expected_retry in range(1, max_retries + 1):
+        claimed = client.get("/agent/jobs/next", headers=headers)
+        assert claimed.status_code == 200
+        assert claimed.json() is not None
+        assert claimed.json()["job_id"] == job["id"]
+
+        with db_session_factory() as db:
+            row = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(job["id"])))
+            assert row is not None
+            row.locked_at = datetime.now(timezone.utc) - timedelta(minutes=get_settings().claim_timeout_minutes + 5)
+            row.lock_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+            db.commit()
+
+        # On retries 1..max_retries-1 next call re-claims; on max_retries lazy timeout marks FAILED -> returns None
+        if expected_retry == max_retries:
+            after = client.get("/agent/jobs/next", headers=headers)
+            assert after.status_code == 200
+            assert after.json() is None
+
+    owner_job = client.get(f"/owner/jobs/{job['id']}", headers=owner_headers)
+    assert owner_job.status_code == 200
+    assert owner_job.json()["status"] == JobStatus.FAILED.value
+    assert owner_job.json()["retry_count"] == max_retries
+    assert owner_job.json()["failure_reason"] == "agent did not finish"
+
+
+def test_owner_cannot_mark_printing_manually_but_can_mark_ready_or_failed(client: TestClient) -> None:
+    shop = _register_shop(client, idx=8)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    cust = _register_customer(client, idx=5)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    job1 = _create_paid_job(
+        client, shop_code=shop["shop_code"], cust_headers=cust_headers, owner_headers=owner_headers, accept=True
+    )
+    # Manual ACCEPTED -> PRINTING must be blocked (400)
+    block_res = client.patch(
+        f"/owner/jobs/{job1['id']}/status",
+        headers=owner_headers,
+        json={"status": "PRINTING"},
+    )
+    assert block_res.status_code == 400
+
+    # Manual ACCEPTED -> READY succeeds
+    ready_res = client.patch(
+        f"/owner/jobs/{job1['id']}/status",
+        headers=owner_headers,
+        json={"status": "READY"},
+    )
+    assert ready_res.status_code == 200
+    assert ready_res.json()["status"] == JobStatus.READY.value
+
+    # Manual ACCEPTED -> FAILED succeeds with message
+    job2 = _create_paid_job(
+        client, shop_code=shop["shop_code"], cust_headers=cust_headers, owner_headers=owner_headers, accept=True
+    )
+    fail_res = client.patch(
+        f"/owner/jobs/{job2['id']}/status",
+        headers=owner_headers,
+        json={"status": "FAILED", "message": "Corrupted layout reported by operator"},
+    )
+    assert fail_res.status_code == 200
+    assert fail_res.json()["status"] == JobStatus.FAILED.value
+    assert fail_res.json()["failure_reason"] == "Corrupted layout reported by operator"
+
+
+def test_multi_file_job_returns_files_list_and_downloads_by_item_id(
+    client: TestClient,
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    shop = _register_shop(client, idx=9)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    cust = _register_customer(client, idx=6)
+    cust_headers = {"Authorization": f"Bearer {cust['access_token']}"}
+
+    pdf_1 = _make_pdf_bytes(2)
+    pdf_2 = _make_pdf_bytes(4)
+    base_job = _create_paid_job(
+        client,
+        shop_code=shop["shop_code"],
+        cust_headers=cust_headers,
+        owner_headers=owner_headers,
+        accept=True,
+        pdf_bytes=pdf_1,
+    )
+
+    # Attach a second PrintJobItem to the same job inside storage/uploads
+    with db_session_factory() as db:
+        job_row = db.scalar(select(PrintJob).where(PrintJob.id == uuid.UUID(base_job["id"])))
+        assert job_row is not None
+        uploads_dir = get_settings().uploads_dir
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        stored_name = f"second_{uuid.uuid4().hex}.pdf"
+        second_path = uploads_dir / stored_name
+        second_path.write_bytes(pdf_2)
+        item2 = PrintJobItem(
+            print_job_id=job_row.id,
+            shop_id=job_row.shop_id,
+            original_filename="appendix.pdf",
+            stored_filename=stored_name,
+            storage_path=str(second_path.resolve()),
+            file_size_bytes=len(pdf_2),
+            sha256_hash=hashlib.sha256(pdf_2).hexdigest(),
+            total_pdf_pages=4,
+            page_range_spec="1-4",
+            selected_page_count=4,
+            color_mode=ColorMode.BW,
+            duplex_mode=DuplexMode.SINGLE,
+            paper_size=PaperSize.A4,
+            copies=1,
+            calculated_price=Decimal("8.00"),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        db.add(item2)
+        db.commit()
+        item2_id = str(item2.id)
+
+    _, token = _pair_device(client, owner_headers=owner_headers, name="Multi-file PC")
+    dev_headers = {"Authorization": f"Bearer {token}"}
+
+    # Before claiming, item file download is blocked
+    assert client.get(f"/agent/jobs/{base_job['id']}/files/{item2_id}", headers=dev_headers).status_code == 403
+
+    next_res = client.get("/agent/jobs/next", headers=dev_headers)
+    assert next_res.status_code == 200
+    payload = next_res.json()
+    assert payload is not None
+    assert "files" in payload
+    assert len(payload["files"]) == 2
+    by_name = {f["name"]: f for f in payload["files"]}
+    assert by_name["job.pdf"]["page_count"] == 2
+    assert by_name["appendix.pdf"]["page_count"] == 4
+    assert by_name["appendix.pdf"]["id"] == item2_id
+
+    dl_1 = client.get(f"/agent/jobs/{base_job['id']}/files/{by_name['job.pdf']['id']}", headers=dev_headers)
+    dl_2 = client.get(f"/agent/jobs/{base_job['id']}/files/{by_name['appendix.pdf']['id']}", headers=dev_headers)
+    assert dl_1.status_code == 200 and dl_1.content == pdf_1
+    assert dl_2.status_code == 200 and dl_2.content == pdf_2
+
+    # Non-existent item id gives 404
+    assert client.get(f"/agent/jobs/{base_job['id']}/files/{uuid.uuid4()}", headers=dev_headers).status_code == 404
+
+
+def test_heartbeat_printers_list_validation(client: TestClient) -> None:
+    shop = _register_shop(client, idx=10)
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+    _, token = _pair_device(client, owner_headers=owner_headers, name="Validation PC")
+    dev_headers = {"Authorization": f"Bearer {token}"}
+
+    # > 20 printers rejected with 422
+    too_many = [f"Printer {i}" for i in range(21)]
+    assert client.post("/agent/heartbeat", headers=dev_headers, json={"printers": too_many}).status_code == 422
+
+    # Name > 100 chars rejected with 422
+    too_long = ["P" * 101]
+    assert client.post("/agent/heartbeat", headers=dev_headers, json={"printers": too_long}).status_code == 422
+
+    # Blank printer name rejected with 422
+    assert client.post("/agent/heartbeat", headers=dev_headers, json={"printers": ["   "]}).status_code == 422
+
+    # Exactly 20 valid names <= 100 chars succeeds
+    valid_20 = [f"Printer_{i:02d}" for i in range(20)]
+    ok = client.post(
+        "/agent/heartbeat",
+        headers=dev_headers,
+        json={"printers": valid_20, "selected_printer": "Printer_00"},
+    )
+    assert ok.status_code == 200

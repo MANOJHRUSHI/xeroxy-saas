@@ -499,12 +499,28 @@ def test_owner_and_staff_job_isolation_transitions_file_download_and_active_guar
     assert client.patch(f"/owner/jobs/{job_a['id']}/status", headers=headers_a, json={"status": "PRINTING"}).status_code == 400
     assert client.patch(f"/owner/jobs/{job_a['id']}/status", headers=headers_a, json={"status": "COMPLETED"}).status_code == 400
 
-    # Pay job_a, then valid transition path: PAID -> ACCEPTED -> PRINTING -> READY -> COMPLETED
+    # Pay job_a, then owner/staff manual transition: PAID -> ACCEPTED -> READY -> COMPLETED (manual PRINTING is blocked)
     _pay_job_demo(client, cust_headers, job_a["id"])
-    for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
+    assert (
+        client.patch(
+            f"/owner/jobs/{job_a['id']}/status",
+            headers=headers_a,
+            json={"status": "ACCEPTED"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            f"/owner/jobs/{job_a['id']}/status",
+            headers=staff_a_headers,
+            json={"status": "PRINTING"},
+        ).status_code
+        == 400
+    )
+    for next_status in ("READY", "COMPLETED"):
         step = client.patch(
             f"/owner/jobs/{job_a['id']}/status",
-            headers=staff_a_headers if next_status == "PRINTING" else headers_a,
+            headers=staff_a_headers if next_status == "READY" else headers_a,
             json={"status": next_status},
         )
         assert step.status_code == 200, step.text
@@ -644,7 +660,7 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
         files={"file": ("old_done.pdf", _make_pdf_bytes(1), "application/pdf")},
     ).json()
     _pay_job_demo(client, cust_headers, j_old["id"])
-    for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
+    for next_status in ("ACCEPTED", "READY", "COMPLETED"):
         assert (
             client.patch(
                 f"/owner/jobs/{j_old['id']}/status",
@@ -695,7 +711,7 @@ def test_cleanup_files_script_is_idempotent_and_marks_410(
         files={"file": ("fresh_done.pdf", _make_pdf_bytes(1), "application/pdf")},
     ).json()
     _pay_job_demo(client, cust_headers, j_fresh["id"])
-    for next_status in ("ACCEPTED", "PRINTING", "READY", "COMPLETED"):
+    for next_status in ("ACCEPTED", "READY", "COMPLETED"):
         assert (
             client.patch(
                 f"/owner/jobs/{j_fresh['id']}/status",

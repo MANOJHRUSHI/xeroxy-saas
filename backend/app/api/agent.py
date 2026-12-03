@@ -1,7 +1,7 @@
 from typing import Optional
 import uuid
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -66,6 +66,7 @@ def agent_next_job_endpoint(
 @router.get("/jobs/{job_id}/file")
 def agent_download_job_file_endpoint(
     job_id: uuid.UUID,
+    item_id: Optional[uuid.UUID] = Query(default=None),
     auth: tuple[Device, Shop] = Depends(get_active_agent_device),
     db: Session = Depends(get_db),
 ) -> FileResponse:
@@ -75,6 +76,29 @@ def agent_download_job_file_endpoint(
         device=device,
         shop=shop,
         job_id=job_id,
+        item_id=item_id,
+    )
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        filename=original_filename,
+    )
+
+
+@router.get("/jobs/{job_id}/files/{item_id}")
+def agent_download_job_item_file_endpoint(
+    job_id: uuid.UUID,
+    item_id: uuid.UUID,
+    auth: tuple[Device, Shop] = Depends(get_active_agent_device),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    device, shop = auth
+    file_path, media_type, original_filename = resolve_agent_job_file(
+        db,
+        device=device,
+        shop=shop,
+        job_id=job_id,
+        item_id=item_id,
     )
     return FileResponse(
         path=str(file_path),

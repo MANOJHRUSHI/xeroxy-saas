@@ -1,0 +1,14 @@
+[project]
+name = "xeroxy-agent"
+version = "0.1.0"
+description = "Xeroxy SaaS Windows print shop desktop agent"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "keyring>=25.0.0",
+    "Pillow>=10.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

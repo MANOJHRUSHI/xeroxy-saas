@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any, Literal, Optional
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.enums import ColorMode, DeviceStatus, DuplexMode, JobStatus, PaperSize
 
@@ -48,14 +48,44 @@ class AgentPairResponse(BaseModel):
 
 
 class AgentHeartbeatRequest(BaseModel):
-    printers: list[Any] = Field(default_factory=list)
-    selected_printer: Optional[str] = Field(default=None, max_length=255)
+    printers: list[str] = Field(default_factory=list, max_length=20)
+    selected_printer: Optional[str] = Field(default=None, max_length=100)
+
+    @field_validator("printers")
+    @classmethod
+    def validate_printers(cls, value: list[str]) -> list[str]:
+        if len(value) > 20:
+            raise ValueError("At most 20 printers may be reported.")
+        cleaned: list[str] = []
+        for item in value:
+            name = item.strip()
+            if not name:
+                raise ValueError("Printer name cannot be empty.")
+            if len(name) > 100:
+                raise ValueError("Each printer name must be at most 100 characters.")
+            cleaned.append(name)
+        return cleaned
 
 
 class AgentHeartbeatResponse(BaseModel):
     status: str = "ok"
     device_id: uuid.UUID
     last_seen_at: datetime
+
+
+class AgentJobFileResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    page_count: Optional[int]
+    total_pages: Optional[int]
+    selected_pages: Optional[int]
+    copies: int
+    color_mode: ColorMode
+    duplex_mode: DuplexMode
+    paper_size: PaperSize
+    page_range: str
+    download_path: str
+    download_url: str
 
 
 class AgentJobItemResponse(BaseModel):
@@ -84,6 +114,7 @@ class AgentNextJobResponse(BaseModel):
     retry_count: int
     locked_at: datetime
     lock_expires_at: datetime
+    files: list[AgentJobFileResponse] = Field(default_factory=list)
     items: list[AgentJobItemResponse]
 
 

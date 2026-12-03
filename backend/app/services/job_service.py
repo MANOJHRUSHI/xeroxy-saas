@@ -35,8 +35,8 @@ OWNER_UNKNOWN_PAGES_NOTE = "pages not detected, check before accepting"
 ALLOWED_JOB_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
     JobStatus.PENDING: {JobStatus.REJECTED},
     JobStatus.PAID: {JobStatus.ACCEPTED, JobStatus.REJECTED},
-    JobStatus.ACCEPTED: {JobStatus.PRINTING},
-    JobStatus.PRINTING: {JobStatus.READY},
+    JobStatus.ACCEPTED: {JobStatus.READY, JobStatus.FAILED},
+    JobStatus.PRINTING: {JobStatus.READY, JobStatus.FAILED},
     JobStatus.READY: {JobStatus.COMPLETED},
 }
 
@@ -490,7 +490,14 @@ def update_shop_job_status(
 
     prev = job.status.value
     job.status = new_status
-    if new_status == JobStatus.REJECTED:
+    if new_status == JobStatus.READY:
+        job.locked_at = None
+        job.lock_expires_at = None
+    elif new_status == JobStatus.FAILED:
+        job.locked_at = None
+        job.lock_expires_at = None
+        job.failure_reason = message or "Marked failed manually by shop."
+    elif new_status == JobStatus.REJECTED:
         if prev == JobStatus.PAID.value:
             refund_paid_job_on_reject(
                 db,
