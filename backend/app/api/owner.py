@@ -1,15 +1,18 @@
+from typing import Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_active_shop, get_current_shop, require_roles
 from app.core.rate_limit import get_client_ip, limiter
 from app.db.session import get_db
-from app.models.enums import UserRole
+from app.models.enums import JobStatus, UserRole
 from app.models.shop import QRCode, Shop, ShopPricing, ShopStaff, Subscription
 from app.models.user import User
+from app.schemas.jobs import JobStatusUpdateRequest, PrintJobResponse
 from app.schemas.owner import (
     PricingResponse,
     PricingUpdateRequest,
@@ -22,6 +25,12 @@ from app.schemas.owner import (
 )
 from app.services.audit_service import record_audit
 from app.services.auth_service import create_staff_account
+from app.services.job_service import (
+    get_shop_job,
+    list_shop_jobs,
+    resolve_shop_job_file,
+    update_shop_job_status,
+)
 from app.services.qr_service import build_shop_customer_url
 
 router = APIRouter(prefix="/owner", tags=["Shop Owner & Staff"])
@@ -261,4 +270,60 @@ def toggle_shop_staff(
         mobile=user.mobile,
         is_active=staff_link.is_active,
         created_at=staff_link.created_at,
+    )
+
+
+@router.get("/jobs", response_model=list[PrintJobResponse])
+def list_owner_jobs(
+    status_filter: Optional[JobStatus] = Query(default=None, alias="status"),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> list[PrintJobResponse]:
+    return list_shop_jobs(db, shop=shop, status_filter=status_filter)
+
+
+@router.get("/jobs/{job_id}", response_model=PrintJobResponse)
+def get_owner_job(
+    job_id: uuid.UUID,
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> PrintJobResponse:
+    return get_shop_job(db, shop=shop, job_id=job_id)
+
+
+@router.patch("/jobs/{job_id}/status", response_model=PrintJobResponse)
+def patch_owner_job_status(
+    request: Request,
+    job_id: uuid.UUID,
+    payload: JobStatusUpdateRequest,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER, UserRole.STAFF)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> PrintJobResponse:
+    return update_shop_job_status(
+        db,
+        user=current_user,
+        shop=shop,
+        job_id=job_id,
+        new_status=payload.status,
+        message=payload.message,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.get("/jobs/{job_id}/file")
+def download_owner_job_file(
+    job_id: uuid.UUID,
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    file_path, media_type, original_filename = resolve_shop_job_file(
+        db,
+        shop=shop,
+        job_id=job_id,
+    )
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        filename=original_filename,
     )

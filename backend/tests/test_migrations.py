@@ -120,6 +120,11 @@ def test_alembic_upgrade_head_on_empty_db_and_seed_plans(tmp_path: Path) -> None
             "CANCELLED",
         }
         assert {j.value for j in JobStatus} == {
+            "PENDING",
+            "ACCEPTED",
+            "REJECTED",
+            "PRINTING",
+            "READY",
             "PAYMENT_PENDING",
             "PAID",
             "QUEUED",

@@ -1,0 +1,421 @@
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+from typing import Optional
+import uuid
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.models.enums import (
+    ActorType,
+    ColorMode,
+    DuplexMode,
+    JobStatus,
+    PaperSize,
+    SubscriptionStatus,
+    UserRole,
+)
+from app.models.job import PrintJob, PrintJobItem, PrintJobLog
+from app.models.shop import Shop, ShopPricing, Subscription
+from app.models.user import User
+from app.schemas.jobs import PrintJobItemResponse, PrintJobResponse
+from app.services.audit_service import record_audit
+from app.services.upload_service import (
+    TYPE_MEDIA_TYPE,
+    SavedUploadInfo,
+    parse_page_range,
+)
+
+ALLOWED_JOB_TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
+    JobStatus.PENDING: {JobStatus.ACCEPTED, JobStatus.REJECTED},
+    JobStatus.ACCEPTED: {JobStatus.PRINTING},
+    JobStatus.PRINTING: {JobStatus.READY},
+    JobStatus.READY: {JobStatus.COMPLETED},
+}
+
+
+def _q(val: Decimal) -> Decimal:
+    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def is_shop_active_and_subscribed(db: Session, shop: Shop) -> bool:
+    """Return True only if shop is active and its trial/subscription has not expired or been suspended."""
+    if not shop.is_active:
+        return False
+
+    sub = db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
+    if not sub:
+        return False
+    if sub.status in (SubscriptionStatus.SUSPENDED, SubscriptionStatus.CANCELLED):
+        return False
+    if sub.ends_at is not None:
+        ends_at = sub.ends_at
+        if ends_at.tzinfo is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        if ends_at <= datetime.now(timezone.utc):
+            return False
+    return True
+
+
+def resolve_public_shop(db: Session, shop_code: str) -> tuple[Shop, ShopPricing]:
+    normalized = shop_code.strip().upper()
+    shop = db.scalar(select(Shop).where(Shop.shop_code == normalized))
+    if not shop or not is_shop_active_and_subscribed(db, shop):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Shop not found.",
+        )
+
+    pricing = db.scalar(select(ShopPricing).where(ShopPricing.shop_id == shop.id))
+    if not pricing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Shop not found.",
+        )
+    return shop, pricing
+
+
+def calculate_job_price(
+    *,
+    shop: Shop,
+    pricing: ShopPricing,
+    total_pages: Optional[int],
+    page_range_spec: str,
+    color_mode: ColorMode,
+    duplex_mode: DuplexMode,
+    paper_size: PaperSize,
+    copies: int,
+) -> tuple[Decimal, Optional[int]]:
+    """Validate options against shop capabilities and calculate authoritative total amount."""
+    if color_mode == ColorMode.COLOR and not shop.supports_color:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This shop does not support color printing.",
+        )
+    if duplex_mode == DuplexMode.DOUBLE and not shop.supports_duplex:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This shop does not support double-sided printing.",
+        )
+    if paper_size == PaperSize.A3 and not shop.supports_a3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This shop does not support A3 paper size.",
+        )
+    if copies < 1 or copies > 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Copies must be between 1 and 100.",
+        )
+
+    selected_count: Optional[int] = None
+    if total_pages is not None:
+        selected_pages = parse_page_range(page_range_spec, total_pages)
+        selected_count = len(selected_pages)
+        base_rate = pricing.color_per_page if color_mode == ColorMode.COLOR else pricing.bw_per_page
+        paper_surcharge = (
+            pricing.a3_surcharge_per_page if paper_size == PaperSize.A3 else pricing.a4_surcharge_per_page
+        )
+        effective_page_rate = _q(base_rate + paper_surcharge)
+        pages_subtotal = _q(effective_page_rate * Decimal(selected_count * copies))
+    else:
+        pages_subtotal = Decimal("0.00")
+
+    duplex_or_sided_fee = _q(
+        pricing.double_sided_fee if duplex_mode == DuplexMode.DOUBLE else pricing.single_sided_fee
+    )
+    copy_handling_fee = _q(pricing.copy_handling_fee * Decimal(copies))
+
+    raw_total = _q(pages_subtotal + duplex_or_sided_fee + copy_handling_fee)
+    final_amount = _q(max(raw_total, _q(pricing.minimum_order_amount)))
+    return final_amount, selected_count
+
+
+def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = None) -> PrintJobResponse:
+    resolved_shop_code = shop_code
+    if resolved_shop_code is None:
+        resolved_shop_code = db.scalar(select(Shop.shop_code).where(Shop.id == job.shop_id)) or ""
+
+    items = db.scalars(
+        select(PrintJobItem).where(PrintJobItem.print_job_id == job.id)
+    ).all()
+    return PrintJobResponse(
+        id=job.id,
+        job_code=job.job_code,
+        shop_id=job.shop_id,
+        shop_code=resolved_shop_code,
+        customer_id=job.customer_id,
+        status=job.status,
+        total_amount=job.total_amount,
+        currency=job.currency,
+        notes=job.notes,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+        items=[
+            PrintJobItemResponse(
+                id=item.id,
+                original_filename=item.original_filename,
+                file_size_bytes=item.file_size_bytes,
+                total_pages=item.total_pdf_pages,
+                selected_pages=item.selected_page_count,
+                pages_status="known" if item.total_pdf_pages is not None else "unknown",
+                page_range_spec=item.page_range_spec,
+                color_mode=item.color_mode,
+                duplex_mode=item.duplex_mode,
+                paper_size=item.paper_size,
+                copies=item.copies,
+                calculated_price=item.calculated_price,
+            )
+            for item in items
+        ],
+    )
+
+
+def _generate_job_code() -> str:
+    return f"JOB-{uuid.uuid4().hex[:8].upper()}"
+
+
+def create_customer_print_job(
+    db: Session,
+    *,
+    customer: User,
+    shop_code: str,
+    upload_info: SavedUploadInfo,
+    copies: int,
+    color_mode: ColorMode,
+    duplex_mode: DuplexMode,
+    paper_size: PaperSize,
+    page_range: Optional[str],
+    notes: Optional[str],
+    ip_address: Optional[str] = None,
+) -> PrintJobResponse:
+    shop, pricing = resolve_public_shop(db, shop_code)
+    normalized_range = (page_range or "ALL").strip() or "ALL"
+
+    total_amount, selected_pages = calculate_job_price(
+        shop=shop,
+        pricing=pricing,
+        total_pages=upload_info.total_pages,
+        page_range_spec=normalized_range,
+        color_mode=color_mode,
+        duplex_mode=duplex_mode,
+        paper_size=paper_size,
+        copies=copies,
+    )
+
+    cleaned_notes = notes.strip() if notes and notes.strip() else None
+    job = PrintJob(
+        job_code=_generate_job_code(),
+        shop_id=shop.id,
+        customer_id=customer.id,
+        status=JobStatus.PENDING,
+        total_amount=total_amount,
+        currency=pricing.currency,
+        notes=cleaned_notes,
+    )
+    db.add(job)
+    db.flush()
+
+    item = PrintJobItem(
+        print_job_id=job.id,
+        shop_id=shop.id,
+        original_filename=upload_info.original_filename,
+        stored_filename=upload_info.stored_filename,
+        storage_path=str(upload_info.storage_path),
+        file_size_bytes=upload_info.file_size_bytes,
+        sha256_hash=upload_info.sha256_hash,
+        total_pdf_pages=upload_info.total_pages,
+        page_range_spec=normalized_range,
+        selected_page_count=selected_pages,
+        color_mode=color_mode,
+        duplex_mode=duplex_mode,
+        paper_size=paper_size,
+        copies=copies,
+        calculated_price=total_amount,
+        expires_at=upload_info.expires_at,
+    )
+    db.add(item)
+
+    db.add(
+        PrintJobLog(
+            print_job_id=job.id,
+            actor_type=ActorType.CUSTOMER,
+            actor_id=str(customer.id),
+            previous_status=None,
+            new_status=JobStatus.PENDING.value,
+            message="Customer submitted print job.",
+        )
+    )
+    record_audit(
+        db,
+        action="CUSTOMER_JOB_CREATE",
+        resource_type="print_job",
+        resource_id=str(job.id),
+        user_id=customer.id,
+        shop_id=shop.id,
+        ip_address=ip_address,
+        metadata={"job_code": job.job_code, "amount": str(total_amount)},
+    )
+    db.commit()
+    db.refresh(job)
+    return _build_job_response(db, job, shop_code=shop.shop_code)
+
+
+def list_customer_jobs(db: Session, *, customer: User) -> list[PrintJobResponse]:
+    jobs = db.scalars(
+        select(PrintJob)
+        .where(PrintJob.customer_id == customer.id)
+        .order_by(PrintJob.created_at.desc())
+    ).all()
+    return [_build_job_response(db, job) for job in jobs]
+
+
+def get_customer_job(db: Session, *, customer: User, job_id: uuid.UUID) -> PrintJobResponse:
+    job = db.scalar(
+        select(PrintJob).where(PrintJob.id == job_id, PrintJob.customer_id == customer.id)
+    )
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+    return _build_job_response(db, job)
+
+
+def cancel_customer_job(
+    db: Session,
+    *,
+    customer: User,
+    job_id: uuid.UUID,
+    ip_address: Optional[str] = None,
+) -> PrintJobResponse:
+    job = db.scalar(
+        select(PrintJob).where(PrintJob.id == job_id, PrintJob.customer_id == customer.id)
+    )
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+
+    if job.status != JobStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only pending print jobs can be cancelled.",
+        )
+
+    prev = job.status.value
+    job.status = JobStatus.CANCELLED
+    db.add(
+        PrintJobLog(
+            print_job_id=job.id,
+            actor_type=ActorType.CUSTOMER,
+            actor_id=str(customer.id),
+            previous_status=prev,
+            new_status=JobStatus.CANCELLED.value,
+            message="Cancelled by customer.",
+        )
+    )
+    record_audit(
+        db,
+        action="CUSTOMER_JOB_CANCEL",
+        resource_type="print_job",
+        resource_id=str(job.id),
+        user_id=customer.id,
+        shop_id=job.shop_id,
+        ip_address=ip_address,
+    )
+    db.commit()
+    db.refresh(job)
+    return _build_job_response(db, job)
+
+
+def list_shop_jobs(
+    db: Session,
+    *,
+    shop: Shop,
+    status_filter: Optional[JobStatus] = None,
+) -> list[PrintJobResponse]:
+    stmt = select(PrintJob).where(PrintJob.shop_id == shop.id)
+    if status_filter is not None:
+        stmt = stmt.where(PrintJob.status == status_filter)
+    jobs = db.scalars(stmt.order_by(PrintJob.created_at.desc())).all()
+    return [_build_job_response(db, job, shop_code=shop.shop_code) for job in jobs]
+
+
+def get_shop_job(db: Session, *, shop: Shop, job_id: uuid.UUID) -> PrintJobResponse:
+    job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+    return _build_job_response(db, job, shop_code=shop.shop_code)
+
+
+def update_shop_job_status(
+    db: Session,
+    *,
+    user: User,
+    shop: Shop,
+    job_id: uuid.UUID,
+    new_status: JobStatus,
+    message: Optional[str] = None,
+    ip_address: Optional[str] = None,
+) -> PrintJobResponse:
+    job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+
+    allowed_next = ALLOWED_JOB_TRANSITIONS.get(job.status, set())
+    if new_status not in allowed_next:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid job status transition from {job.status.value} to {new_status.value}.",
+        )
+
+    prev = job.status.value
+    job.status = new_status
+    actor_type = ActorType.SHOP_OWNER if user.role == UserRole.SHOP_OWNER else ActorType.STAFF
+    db.add(
+        PrintJobLog(
+            print_job_id=job.id,
+            actor_type=actor_type,
+            actor_id=str(user.id),
+            previous_status=prev,
+            new_status=new_status.value,
+            message=message or f"Status updated from {prev} to {new_status.value}.",
+        )
+    )
+    record_audit(
+        db,
+        action="SHOP_JOB_STATUS_UPDATE",
+        resource_type="print_job",
+        resource_id=str(job.id),
+        user_id=user.id,
+        shop_id=shop.id,
+        ip_address=ip_address,
+        metadata={"from": prev, "to": new_status.value},
+    )
+    db.commit()
+    db.refresh(job)
+    return _build_job_response(db, job, shop_code=shop.shop_code)
+
+
+def resolve_shop_job_file(
+    db: Session,
+    *,
+    shop: Shop,
+    job_id: uuid.UUID,
+) -> tuple[Path, str, str]:
+    job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+
+    item = db.scalar(
+        select(PrintJobItem).where(PrintJobItem.print_job_id == job.id, PrintJobItem.shop_id == shop.id)
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file not found.")
+
+    uploads_root = get_settings().uploads_dir.resolve()
+    file_path = Path(item.storage_path).resolve()
+    if not file_path.is_relative_to(uploads_root) or not file_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file not found.")
+
+    media_type = TYPE_MEDIA_TYPE.get(file_path.suffix.lower(), "application/octet-stream")
+    return file_path, media_type, item.original_filename

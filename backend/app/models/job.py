@@ -54,12 +54,13 @@ class PrintJob(Base, TimestampMixin):
     )
     status: Mapped[JobStatus] = mapped_column(
         Enum(JobStatus, native_enum=False, length=32),
-        default=JobStatus.PAYMENT_PENDING,
+        default=JobStatus.PENDING,
         index=True,
         nullable=False,
     )
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(8), default="INR", nullable=False)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     lock_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -89,9 +90,9 @@ class PrintJobItem(Base, TimestampMixin):
     storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     sha256_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    total_pdf_pages: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_pdf_pages: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     page_range_spec: Mapped[str] = mapped_column(String(120), default="ALL", nullable=False)
-    selected_page_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    selected_page_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     color_mode: Mapped[ColorMode] = mapped_column(
         Enum(ColorMode, native_enum=False, length=16), default=ColorMode.BW, nullable=False
     )

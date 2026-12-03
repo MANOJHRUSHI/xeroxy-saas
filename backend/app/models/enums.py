@@ -9,6 +9,11 @@ class UserRole(str, enum.Enum):
 
 
 class JobStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    PRINTING = "PRINTING"
+    READY = "READY"
     PAYMENT_PENDING = "PAYMENT_PENDING"
     PAID = "PAID"
     QUEUED = "QUEUED"

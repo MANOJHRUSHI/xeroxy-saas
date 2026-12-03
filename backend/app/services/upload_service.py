@@ -1,0 +1,273 @@
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+from pathlib import Path
+import re
+from typing import Optional
+import uuid
+import zipfile
+
+from fastapi import HTTPException, UploadFile, status
+from pypdf import PdfReader
+
+from app.core.config import get_settings
+
+UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
+_PAGE_TOKEN_RE = re.compile(r"^\d+(-\d+)?$")
+
+PDF_MAGIC = b"%PDF-"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8\xff"
+OLE2_DOC_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+ZIP_MAGIC = b"PK\x03\x04"
+
+EXT_TO_TYPE = {
+    ".pdf": "pdf",
+    ".doc": "doc",
+    ".docx": "docx",
+    ".jpg": "jpg",
+    ".jpeg": "jpg",
+    ".png": "png",
+}
+
+TYPE_CANONICAL_EXT = {
+    "pdf": ".pdf",
+    "doc": ".doc",
+    "docx": ".docx",
+    "jpg": ".jpg",
+    "png": ".png",
+}
+
+TYPE_MEDIA_TYPE = {
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+
+
+@dataclass(frozen=True)
+class SavedUploadInfo:
+    original_filename: str
+    stored_filename: str
+    storage_path: Path
+    file_size_bytes: int
+    sha256_hash: str
+    file_type: str
+    total_pages: Optional[int]
+    expires_at: datetime
+
+
+def sanitize_filename(name: Optional[str], fallback: str = "document") -> str:
+    base = Path(name or fallback).name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    return cleaned[:200] or fallback
+
+
+def _verify_file_content(file_path: Path, expected_type: str, header_bytes: bytes) -> Optional[int]:
+    """Verify actual file content matches the expected type. Returns page count for PDFs, else None."""
+    if expected_type == "pdf":
+        if not header_bytes.startswith(PDF_MAGIC):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid file signature. File is not a valid PDF.",
+            )
+        try:
+            reader = PdfReader(str(file_path))
+            if reader.is_encrypted:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Password-protected or encrypted PDFs are not supported.",
+                )
+            total_pages = len(reader.pages)
+            if total_pages < 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="PDF contains zero pages.",
+                )
+            return total_pages
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Corrupted or unreadable PDF document.",
+            ) from exc
+
+    if expected_type == "png":
+        if not header_bytes.startswith(PNG_MAGIC):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid file signature. File is not a valid PNG image.",
+            )
+        return None
+
+    if expected_type == "jpg":
+        if not header_bytes.startswith(JPEG_MAGIC):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid file signature. File is not a valid JPEG image.",
+            )
+        return None
+
+    if expected_type == "doc":
+        if not header_bytes.startswith(OLE2_DOC_MAGIC):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid file signature. File is not a valid DOC document.",
+            )
+        return None
+
+    if expected_type == "docx":
+        if not header_bytes.startswith(ZIP_MAGIC):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid file signature. File is not a valid DOCX document.",
+            )
+        try:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                names = set(zf.namelist())
+                if "[Content_Types].xml" not in names or "word/document.xml" not in names:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid DOCX archive structure.",
+                    )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Corrupted or unreadable DOCX document.",
+            ) from exc
+        return None
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Unsupported file type.",
+    )
+
+
+async def validate_and_store_upload(upload: UploadFile) -> SavedUploadInfo:
+    """Validate uploaded file extension, size, and real content signature; store with random safe filename."""
+    settings = get_settings()
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = settings.max_upload_bytes
+
+    raw_ext = Path(upload.filename or "").suffix.lower()
+    expected_type = EXT_TO_TYPE.get(raw_ext)
+    if not expected_type:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file type. Only PDF, DOC, DOCX, JPG, and PNG are allowed.",
+        )
+
+    reported_size = getattr(upload, "size", None)
+    if isinstance(reported_size, int) and reported_size > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"File exceeds maximum allowed size of {settings.max_upload_mb} MB.",
+        )
+
+    canonical_ext = TYPE_CANONICAL_EXT[expected_type]
+    stored_filename = f"{uuid.uuid4().hex}{canonical_ext}"
+    temp_path = settings.uploads_dir / f"{stored_filename}.part"
+    storage_path = settings.uploads_dir / stored_filename
+
+    size = 0
+    hasher = hashlib.sha256()
+    header_buf = bytearray()
+
+    try:
+        with temp_path.open("wb") as out_file:
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"File exceeds maximum allowed size of {settings.max_upload_mb} MB.",
+                    )
+                if len(header_buf) < 16:
+                    needed = 16 - len(header_buf)
+                    header_buf.extend(chunk[:needed])
+                out_file.write(chunk)
+                hasher.update(chunk)
+
+        if size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is empty.",
+            )
+
+        total_pages = _verify_file_content(temp_path, expected_type, bytes(header_buf))
+        temp_path.replace(storage_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.file_retention_hours)
+    return SavedUploadInfo(
+        original_filename=sanitize_filename(upload.filename, fallback=f"document{canonical_ext}"),
+        stored_filename=stored_filename,
+        storage_path=storage_path,
+        file_size_bytes=size,
+        sha256_hash=hasher.hexdigest(),
+        file_type=expected_type,
+        total_pages=total_pages,
+        expires_at=expires_at,
+    )
+
+
+def parse_page_range(spec: str, total_pages: int) -> list[int]:
+    """Parse and validate 1-indexed page range spec ('ALL' or '1-3, 5')."""
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Page range cannot be empty.",
+        )
+    if cleaned.upper() == "ALL":
+        return list(range(1, total_pages + 1))
+
+    selected: set[int] = set()
+    parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    if not parts:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid page range format.",
+        )
+
+    for part in parts:
+        if not _PAGE_TOKEN_RE.match(part):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid page range segment '{part}'. Use numbers or ranges like '1-3,5'.",
+            )
+        if "-" in part:
+            start_str, end_str = part.split("-", 1)
+            start, end = int(start_str), int(end_str)
+            if start < 1 or end < 1 or start > end or end > total_pages:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Page range '{part}' is out of bounds for {total_pages}-page document.",
+                )
+            selected.update(range(start, end + 1))
+        else:
+            page = int(part)
+            if page < 1 or page > total_pages:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Page {page} is out of bounds for {total_pages}-page document.",
+                )
+            selected.add(page)
+
+    if not selected:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one page must be selected.",
+        )
+    return sorted(selected)

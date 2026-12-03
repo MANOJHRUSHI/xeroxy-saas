@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     bootstrap_admin_password: str | None = None
 
     storage_dir: str = "./storage"
+    max_upload_mb: int = Field(default=20, ge=1)
+    file_retention_hours: int = Field(default=24, ge=1)
     rate_limit_enabled: bool = True
     trusted_proxy_count: int = Field(default=0, ge=0)
 
@@ -96,6 +98,14 @@ class Settings(BaseSettings):
     @property
     def qr_dir(self) -> Path:
         return self.storage_root / "qr_codes"
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.storage_root / "uploads"
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":

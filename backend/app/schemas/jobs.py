@@ -1,0 +1,67 @@
+from datetime import datetime
+from decimal import Decimal
+from typing import Optional
+import uuid
+
+from pydantic import BaseModel, Field
+
+from app.models.enums import ColorMode, DuplexMode, JobStatus, PaperSize
+
+
+class PublicPricingResponse(BaseModel):
+    bw_per_page: Decimal
+    color_per_page: Decimal
+    copy_handling_fee: Decimal
+    single_sided_fee: Decimal
+    double_sided_fee: Decimal
+    a4_surcharge_per_page: Decimal
+    a3_surcharge_per_page: Decimal
+    minimum_order_amount: Decimal
+    currency: str
+
+    model_config = {"from_attributes": True}
+
+
+class PublicShopResponse(BaseModel):
+    shop_code: str
+    name: str
+    is_active: bool
+    supports_a3: bool
+    supports_color: bool
+    supports_duplex: bool
+    pricing: PublicPricingResponse
+
+
+class PrintJobItemResponse(BaseModel):
+    id: uuid.UUID
+    original_filename: str
+    file_size_bytes: int
+    total_pages: Optional[int]
+    selected_pages: Optional[int]
+    pages_status: str
+    page_range_spec: str
+    color_mode: ColorMode
+    duplex_mode: DuplexMode
+    paper_size: PaperSize
+    copies: int
+    calculated_price: Decimal
+
+
+class PrintJobResponse(BaseModel):
+    id: uuid.UUID
+    job_code: str
+    shop_id: uuid.UUID
+    shop_code: str
+    customer_id: Optional[uuid.UUID]
+    status: JobStatus
+    total_amount: Decimal
+    currency: str
+    notes: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+    items: list[PrintJobItemResponse]
+
+
+class JobStatusUpdateRequest(BaseModel):
+    status: JobStatus
+    message: Optional[str] = Field(default=None, max_length=500)
