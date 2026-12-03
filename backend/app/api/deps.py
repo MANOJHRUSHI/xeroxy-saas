@@ -8,8 +8,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import decode_token
+from app.core.security import decode_token, hash_token
 from app.db.session import get_db
+from app.models.device import Device
 from app.models.enums import SubscriptionStatus, UserRole
 from app.models.shop import Shop, ShopStaff, Subscription
 from app.models.user import RevokedToken, User
@@ -105,11 +106,8 @@ def get_current_shop(
     return shop
 
 
-def get_active_shop(
-    shop: Shop = Depends(get_current_shop),
-    db: Session = Depends(get_db),
-) -> Shop:
-    """Enforce that the resolved shop is active and its subscription/trial has not expired."""
+def ensure_shop_active(db: Session, shop: Shop) -> Shop:
+    """Enforce that a shop is active and its subscription/trial has not expired."""
     if not shop.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -140,3 +138,47 @@ def get_active_shop(
             )
 
     return shop
+
+
+def get_active_shop(
+    shop: Shop = Depends(get_current_shop),
+    db: Session = Depends(get_db),
+) -> Shop:
+    """Enforce that the resolved shop is active and its subscription/trial has not expired."""
+    return ensure_shop_active(db, shop)
+
+
+def get_active_agent_device(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> tuple[Device, Shop]:
+    """Authenticate an agent device via bearer token and resolve its active shop solely from DB."""
+    if not credentials or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Device authentication credentials were not provided.",
+        )
+
+    token_hash = hash_token(credentials.credentials.strip())
+    device = db.scalar(select(Device).where(Device.token_hash == token_hash))
+    if not device:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid device token.",
+        )
+
+    if not device.is_active or device.revoked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Device token has been revoked.",
+        )
+
+    shop = db.scalar(select(Shop).where(Shop.id == device.shop_id))
+    if not shop:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Associated shop not found.",
+        )
+
+    ensure_shop_active(db, shop)
+    return device, shop

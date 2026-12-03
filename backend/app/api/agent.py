@@ -1,0 +1,102 @@
+from typing import Optional
+import uuid
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
+
+from app.api.deps import get_active_agent_device
+from app.core.rate_limit import get_client_ip, limiter
+from app.db.session import get_db
+from app.models.device import Device
+from app.models.shop import Shop
+from app.schemas.agent import (
+    AgentHeartbeatRequest,
+    AgentHeartbeatResponse,
+    AgentJobResultRequest,
+    AgentJobResultResponse,
+    AgentNextJobResponse,
+    AgentPairRequest,
+    AgentPairResponse,
+)
+from app.services.agent_service import (
+    claim_next_agent_job,
+    pair_agent_device,
+    record_agent_heartbeat,
+    report_agent_job_result,
+    resolve_agent_job_file,
+)
+
+router = APIRouter(prefix="/agent", tags=["Agent Devices"])
+
+
+@router.post("/pair", response_model=AgentPairResponse)
+@limiter.limit("5/minute")
+def pair_agent_endpoint(
+    request: Request,
+    payload: AgentPairRequest,
+    db: Session = Depends(get_db),
+) -> AgentPairResponse:
+    return pair_agent_device(
+        db,
+        pairing_code=payload.pairing_code,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.post("/heartbeat", response_model=AgentHeartbeatResponse)
+def agent_heartbeat_endpoint(
+    payload: AgentHeartbeatRequest,
+    auth: tuple[Device, Shop] = Depends(get_active_agent_device),
+    db: Session = Depends(get_db),
+) -> AgentHeartbeatResponse:
+    device, _ = auth
+    return record_agent_heartbeat(db, device=device, payload=payload)
+
+
+@router.get("/jobs/next", response_model=Optional[AgentNextJobResponse])
+def agent_next_job_endpoint(
+    auth: tuple[Device, Shop] = Depends(get_active_agent_device),
+    db: Session = Depends(get_db),
+) -> Optional[AgentNextJobResponse]:
+    device, shop = auth
+    return claim_next_agent_job(db, device=device, shop=shop)
+
+
+@router.get("/jobs/{job_id}/file")
+def agent_download_job_file_endpoint(
+    job_id: uuid.UUID,
+    auth: tuple[Device, Shop] = Depends(get_active_agent_device),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    device, shop = auth
+    file_path, media_type, original_filename = resolve_agent_job_file(
+        db,
+        device=device,
+        shop=shop,
+        job_id=job_id,
+    )
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        filename=original_filename,
+    )
+
+
+@router.post("/jobs/{job_id}/result", response_model=AgentJobResultResponse)
+def agent_job_result_endpoint(
+    request: Request,
+    job_id: uuid.UUID,
+    payload: AgentJobResultRequest,
+    auth: tuple[Device, Shop] = Depends(get_active_agent_device),
+    db: Session = Depends(get_db),
+) -> AgentJobResultResponse:
+    device, shop = auth
+    return report_agent_job_result(
+        db,
+        device=device,
+        shop=shop,
+        job_id=job_id,
+        payload=payload,
+        ip_address=get_client_ip(request),
+    )

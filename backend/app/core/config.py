@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     trusted_proxy_count: int = Field(default=0, ge=0)
     payments_provider: str = "demo"
     allow_demo_payments: bool = False
+    pairing_code_expire_minutes: int = Field(default=10, ge=1)
+    max_print_retries: int = Field(default=3, ge=1)
+    claim_timeout_minutes: int = Field(default=10, ge=1)
 
     # Email service settings (SMTP or HTTP API)
     email_from: str = "no-reply@xeroxy.local"

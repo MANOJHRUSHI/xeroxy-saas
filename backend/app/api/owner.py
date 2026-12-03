@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.models.enums import JobStatus, UserRole
 from app.models.shop import QRCode, Shop, ShopPricing, ShopStaff, Subscription
 from app.models.user import User
+from app.schemas.agent import DeviceCreateRequest, DeviceCreateResponse, DeviceListItemResponse
 from app.schemas.jobs import JobStatusUpdateRequest, PrintJobResponse
 from app.schemas.payments import JobQuoteRequest, OwnerPaymentResponse, RefundResponse
 from app.schemas.owner import (
@@ -24,6 +25,7 @@ from app.schemas.owner import (
     StaffResponse,
     SubscriptionResponse,
 )
+from app.services.agent_service import create_shop_device, list_shop_devices, revoke_shop_device
 from app.services.audit_service import record_audit
 from app.services.auth_service import create_staff_account
 from app.services.job_service import (
@@ -396,3 +398,46 @@ def get_owner_payments(
     db: Session = Depends(get_db),
 ) -> list[OwnerPaymentResponse]:
     return list_shop_payments(db, shop=shop)
+
+
+@router.post("/devices", response_model=DeviceCreateResponse, status_code=status.HTTP_201_CREATED)
+def post_owner_device(
+    request: Request,
+    payload: DeviceCreateRequest,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> DeviceCreateResponse:
+    return create_shop_device(
+        db,
+        owner=current_user,
+        shop=shop,
+        name=payload.name,
+        ip_address=get_client_ip(request),
+    )
+
+
+@router.get("/devices", response_model=list[DeviceListItemResponse])
+def get_owner_devices(
+    _: User = Depends(require_roles(UserRole.SHOP_OWNER, UserRole.STAFF)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> list[DeviceListItemResponse]:
+    return list_shop_devices(db, shop=shop)
+
+
+@router.patch("/devices/{device_id}/revoke", response_model=DeviceListItemResponse)
+def patch_owner_device_revoke(
+    request: Request,
+    device_id: uuid.UUID,
+    current_user: User = Depends(require_roles(UserRole.SHOP_OWNER)),
+    shop: Shop = Depends(get_active_shop),
+    db: Session = Depends(get_db),
+) -> DeviceListItemResponse:
+    return revoke_shop_device(
+        db,
+        owner=current_user,
+        shop=shop,
+        device_id=device_id,
+        ip_address=get_client_ip(request),
+    )

@@ -60,6 +60,10 @@ class PrintJobResponse(BaseModel):
     owner_note: Optional[str] = None
     page_count_estimated: bool
     file_deleted: bool
+    retry_count: int = 0
+    failure_reason: Optional[str] = None
+    claimed_by_device_id: Optional[uuid.UUID] = None
+    locked_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
     items: list[PrintJobItemResponse]

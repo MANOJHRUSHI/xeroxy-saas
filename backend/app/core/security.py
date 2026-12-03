@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 from typing import Any, Optional
 import uuid
 
@@ -111,6 +112,11 @@ def create_password_reset_token(user_id: str, token_version: int = 1) -> str:
         },
         timedelta(minutes=settings.password_reset_token_expire_minutes),
     )
+
+
+def hash_token(raw_value: str) -> str:
+    """Return deterministic SHA-256 hex digest for storing pairing codes and device tokens."""
+    return hashlib.sha256(raw_value.encode("utf-8")).hexdigest()
 
 
 def decode_token(token: str, expected_type: Optional[str] = None) -> dict[str, Any]:
