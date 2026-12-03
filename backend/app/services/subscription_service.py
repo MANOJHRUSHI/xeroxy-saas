@@ -914,14 +914,33 @@ def _to_admin_shop_response(
     )
 
 
-def admin_list_shops(db: Session) -> list[AdminShopResponse]:
+def admin_list_shops(
+    db: Session,
+    *,
+    status_filter: Optional[SubscriptionStatus] = None,
+) -> list[AdminShopResponse]:
     shops = db.scalars(select(Shop).order_by(Shop.created_at.desc())).all()
-    results = [
-        _to_admin_shop_response(
-            db, shop, db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
-        )
-        for shop in shops
-    ]
+    results: list[AdminShopResponse] = []
+    for shop in shops:
+        sub = db.scalar(select(Subscription).where(Subscription.shop_id == shop.id))
+        in_grace = False
+        if sub is not None:
+            eff_status, in_grace, _, _, _ = evaluate_subscription_state(
+                db, sub, commit_if_changed=False
+            )
+        else:
+            eff_status = SubscriptionStatus.EXPIRED
+
+        if status_filter is not None:
+            if status_filter == SubscriptionStatus.GRACE:
+                if eff_status != SubscriptionStatus.GRACE and not (
+                    eff_status == SubscriptionStatus.PAST_DUE and in_grace
+                ):
+                    continue
+            elif eff_status != status_filter:
+                continue
+
+        results.append(_to_admin_shop_response(db, shop, sub))
     db.commit()
     return results
 

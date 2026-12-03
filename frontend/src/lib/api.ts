@@ -48,7 +48,11 @@ import type {
 const DEFAULT_API_URL = 'http://localhost:8000'
 const REFRESH_TOKEN_STORAGE_KEY = 'xeroxy_refresh_token'
 
-export const API_BASE_URL = (import.meta.env.VITE_API_URL || DEFAULT_API_URL).replace(/\/+$/, '')
+const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim()
+if (!rawApiUrl && import.meta.env.PROD) {
+  throw new Error('VITE_API_URL is missing in production build.')
+}
+export const API_BASE_URL = (rawApiUrl || DEFAULT_API_URL).replace(/\/+$/, '')
 
 /**
  * Security storage choice:

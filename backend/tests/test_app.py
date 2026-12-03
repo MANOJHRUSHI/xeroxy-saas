@@ -84,3 +84,20 @@ def test_env_aliases_and_postgres_url_normalization(monkeypatch: pytest.MonkeyPa
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     with pytest.raises(ValidationError, match="SECRET_KEY"):
         Settings(_env_file=None)
+
+    # Postgres DATABASE_URL with placeholder SECRET_KEY must fail even when APP_ENV != production
+    with pytest.raises(ValidationError, match="PostgreSQL"):
+        Settings(
+            _env_file=None,
+            app_env="development",
+            database_url="postgresql://user:pass@host:5432/xeroxy",
+            jwt_secret_key=DEFAULT_JWT_SECRET_KEY,
+        )
+
+    ok_dev_pg = Settings(
+        _env_file=None,
+        app_env="development",
+        database_url="postgresql://user:pass@host:5432/xeroxy",
+        jwt_secret_key="a" * 32,
+    )
+    assert ok_dev_pg.database_url.startswith("postgresql://")

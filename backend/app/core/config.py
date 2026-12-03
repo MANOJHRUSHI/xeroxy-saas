@@ -163,6 +163,17 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
+        is_postgres = self.database_url.startswith("postgresql") or self.database_url.startswith(
+            "postgres://"
+        )
+        if is_postgres and (
+            not self.jwt_secret_key or self.jwt_secret_key == DEFAULT_JWT_SECRET_KEY
+        ):
+            raise ValueError(
+                "Refusing to start with a PostgreSQL DATABASE_URL and default/empty "
+                "SECRET_KEY / JWT_SECRET_KEY."
+            )
+
         if not self.is_production:
             return self
 

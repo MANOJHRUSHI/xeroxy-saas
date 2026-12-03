@@ -451,6 +451,29 @@ def test_admin_endpoints_rbac_extend_plan_update_and_audit_logs(
         assert ext_audit is not None
         assert plan_audit is not None
 
+    # /admin/shops honors ?status= query param including GRACE
+    trial_shops = client.get("/admin/shops?status=TRIAL", headers=admin_headers)
+    assert trial_shops.status_code == 200
+    assert any(item["shop_code"] == shop["shop_code"] for item in trial_shops.json())
+
+    active_shops = client.get("/admin/shops?status=ACTIVE", headers=admin_headers)
+    assert active_shops.status_code == 200
+    assert all(item["subscription_status"] == "ACTIVE" for item in active_shops.json())
+
+    # Put shop in grace window and verify ?status=GRACE returns it
+    with db_session_factory() as db:
+        sub_row = db.scalar(select(Subscription).where(Subscription.shop_id == uuid.UUID(shop["shop_id"])))
+        assert sub_row is not None
+        sub_row.plan_code = "BASIC"
+        sub_row.plan_name = "BASIC"
+        sub_row.status = SubscriptionStatus.ACTIVE
+        sub_row.ends_at = datetime.now(timezone.utc) - timedelta(days=1)
+        db.commit()
+
+    grace_shops = client.get("/admin/shops?status=GRACE", headers=admin_headers)
+    assert grace_shops.status_code == 200
+    assert [item["shop_code"] for item in grace_shops.json()] == [shop["shop_code"]]
+
 
 def test_checkout_price_change_cancels_old_order_and_creates_new(
     client: TestClient,

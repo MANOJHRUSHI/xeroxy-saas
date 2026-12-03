@@ -1,12 +1,13 @@
+from typing import Optional
 import uuid
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
 from app.core.rate_limit import get_client_ip
 from app.db.session import get_db
-from app.models.enums import UserRole
+from app.models.enums import SubscriptionStatus, UserRole
 from app.models.user import User
 from app.schemas.subscriptions import (
     AdminExtendSubscriptionRequest,
@@ -30,10 +31,11 @@ router = APIRouter(prefix="/admin", tags=["Platform Admin"])
 
 @router.get("/shops", response_model=list[AdminShopResponse])
 def admin_get_shops(
+    status_filter: Optional[SubscriptionStatus] = Query(default=None, alias="status"),
     _: User = Depends(require_roles(UserRole.SUPER_ADMIN)),
     db: Session = Depends(get_db),
 ) -> list[AdminShopResponse]:
-    return admin_list_shops(db)
+    return admin_list_shops(db, status_filter=status_filter)
 
 
 @router.patch("/shops/{shop_id}/suspend", response_model=AdminShopResponse)
