@@ -3,6 +3,7 @@ from pydantic import ValidationError
 import pytest
 
 from app.core.config import DEFAULT_JWT_SECRET_KEY, Settings
+from app.db.session import create_db_engine, normalize_database_url
 from app.main import app, create_app
 
 
@@ -101,3 +102,36 @@ def test_env_aliases_and_postgres_url_normalization(monkeypatch: pytest.MonkeyPa
         jwt_secret_key="a" * 32,
     )
     assert ok_dev_pg.database_url.startswith("postgresql://")
+
+
+def test_session_and_alembic_normalize_postgres_to_psycopg() -> None:
+    from pathlib import Path
+
+    assert (
+        normalize_database_url("postgres://user:pass@host:5432/xeroxy")
+        == "postgresql+psycopg://user:pass@host:5432/xeroxy"
+    )
+    assert (
+        normalize_database_url("postgresql://user:pass@host:5432/xeroxy")
+        == "postgresql+psycopg://user:pass@host:5432/xeroxy"
+    )
+    assert (
+        normalize_database_url("postgresql+psycopg://user:pass@host:5432/xeroxy")
+        == "postgresql+psycopg://user:pass@host:5432/xeroxy"
+    )
+    assert normalize_database_url("sqlite:///./xeroxy.db") == "sqlite:///./xeroxy.db"
+
+    pg_engine = create_db_engine("postgres://user:pass@localhost:5432/xeroxy")
+    try:
+        assert pg_engine.url.drivername == "postgresql+psycopg"
+    finally:
+        pg_engine.dispose()
+
+    pg_engine_2 = create_db_engine("postgresql://user:pass@localhost:5432/xeroxy")
+    try:
+        assert pg_engine_2.url.drivername == "postgresql+psycopg"
+    finally:
+        pg_engine_2.dispose()
+
+    env_py = Path(__file__).resolve().parents[1] / "alembic" / "env.py"
+    assert "normalize_database_url" in env_py.read_text(encoding="utf-8")

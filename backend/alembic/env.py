@@ -5,6 +5,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.core.config import Settings
 from app.db.base import Base
+from app.db.session import normalize_database_url
 import app.models  # noqa: F401
 
 config = context.config
@@ -12,9 +13,9 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-database_url = config.attributes.get("database_url") or Settings().database_url
-if database_url.startswith("postgres://"):
-    database_url = "postgresql://" + database_url[len("postgres://") :]
+database_url = normalize_database_url(
+    config.attributes.get("database_url") or Settings().database_url
+)
 config.set_main_option("sqlalchemy.url", database_url)
 
 target_metadata = Base.metadata
