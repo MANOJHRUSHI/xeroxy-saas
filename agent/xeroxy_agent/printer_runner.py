@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from xeroxy_agent.config import ConfigError
+from xeroxy_agent.config import ConfigError, resolve_sumatra_executable
 
 DEFAULT_MAX_COPIES = 100
 PAGE_RANGE_PATTERN = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
@@ -84,11 +84,7 @@ def print_pdf(
     duplex_mode: str = "SINGLE",
     page_range: str = "ALL",
 ) -> None:
-    exe = Path(sumatra_path)
-    if not sumatra_path or not exe.is_file():
-        raise ConfigError(
-            f"SumatraPDF executable not found at '{sumatra_path}'. Install SumatraPDF or configure path."
-        )
+    exe = resolve_sumatra_executable(sumatra_path)
     if not printer_name or not printer_name.strip():
         raise PrintExecutionError("No target printer configured.")
     if not pdf_path.is_file():

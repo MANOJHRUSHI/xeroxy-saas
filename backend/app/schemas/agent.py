@@ -129,3 +129,8 @@ class AgentJobResultResponse(BaseModel):
     status: JobStatus
     retry_count: int
     failure_reason: Optional[str] = None
+
+
+class AgentVersionResponse(BaseModel):
+    latest_version: str
+    download_url: Optional[str] = None

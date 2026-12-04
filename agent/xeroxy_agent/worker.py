@@ -1,3 +1,4 @@
+from datetime import datetime
 import logging
 from pathlib import Path
 import random
@@ -6,12 +7,13 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import uuid
 
 from xeroxy_agent.client import AgentAuthError, AgentPermanentApiError
 from xeroxy_agent.config import AgentConfig
 from xeroxy_agent.converter import convert_to_pdf
+from xeroxy_agent.errors import format_user_error
 from xeroxy_agent.printer_runner import print_pdf
 from xeroxy_agent.printers import list_printers
 from xeroxy_agent.state import AgentStateStore
@@ -41,6 +43,7 @@ class AgentRunner:
         heartbeat_interval: float = 30.0,
         active_poll_interval: float = 5.0,
         idle_poll_interval: float = 30.0,
+        on_status_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self.config = config
         self.api = api_client
@@ -49,6 +52,14 @@ class AgentRunner:
         self.active_poll_interval = active_poll_interval
         self.idle_poll_interval = idle_poll_interval
         self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.on_status_change = on_status_change
+        self.is_online: bool = False
+        self.auth_revoked: bool = False
+        self.last_error: Optional[str] = None
+        self.last_job_code: Optional[str] = None
+        self.last_job_status: Optional[str] = None
+        self.last_job_at: Optional[str] = None
         self._last_heartbeat_at = 0.0
         self._poll_error_streak = 0
 
@@ -59,6 +70,25 @@ class AgentRunner:
                 job_id,
             )
 
+    def _notify_status(self) -> None:
+        if self.on_status_change is not None:
+            try:
+                self.on_status_change()
+            except Exception:
+                pass
+
+    @property
+    def is_paused(self) -> bool:
+        return self.pause_event.is_set()
+
+    def pause(self) -> None:
+        self.pause_event.set()
+        self._notify_status()
+
+    def resume(self) -> None:
+        self.pause_event.clear()
+        self._notify_status()
+
     def _handle_revoked_auth(self, exc: AgentAuthError) -> None:
         msg = (
             f"Authentication rejected by server ({exc.status_code}): {exc.detail}. "
@@ -66,7 +96,11 @@ class AgentRunner:
         )
         logger.error(msg)
         print(msg, file=sys.stderr)
+        self.is_online = False
+        self.auth_revoked = True
+        self.last_error = format_user_error(exc)
         self.stop_event.set()
+        self._notify_status()
 
     def _try_report_now(
         self,
@@ -230,12 +264,22 @@ class AgentRunner:
 
             self._submit_result(job_id, status="PRINTED")
             logger.info("Printed job_id=%s successfully.", job_id)
+            self.last_job_code = str(job.get("job_code") or job_id)
+            self.last_job_status = "PRINTED"
+            self.last_job_at = datetime.now().strftime("%H:%M:%S")
+            self.last_error = None
+            self._notify_status()
         except AgentAuthError as exc:
             self._handle_revoked_auth(exc)
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
             logger.error("Failed printing job_id=%s: %s", job_id, err_msg)
             self._submit_result(job_id, status="FAILED", error_message=err_msg)
+            self.last_job_code = str(job.get("job_code") or job_id)
+            self.last_job_status = "FAILED"
+            self.last_job_at = datetime.now().strftime("%H:%M:%S")
+            self.last_error = format_user_error(exc)
+            self._notify_status()
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -271,6 +315,11 @@ class AgentRunner:
         try:
             job = self.api.get_next_job()
             self._poll_error_streak = 0
+            was_offline = not self.is_online or self.last_error is not None
+            self.is_online = True
+            self.last_error = None
+            if was_offline:
+                self._notify_status()
         except AgentAuthError as exc:
             self._handle_revoked_auth(exc)
             return False
@@ -283,6 +332,9 @@ class AgentRunner:
 
     def run_forever(self) -> None:
         while not self.stop_event.is_set():
+            if self.pause_event.is_set():
+                self.stop_event.wait(timeout=1.0)
+                continue
             try:
                 did_work = self.run_once()
                 if self.stop_event.is_set():
@@ -293,6 +345,9 @@ class AgentRunner:
                     current_wait = self.idle_poll_interval + random.uniform(0.0, 2.0)
             except Exception as exc:
                 logger.error("Agent poll error: %s", exc)
+                self.is_online = False
+                self.last_error = format_user_error(exc)
+                self._notify_status()
                 current_wait = self.compute_next_wait_on_error()
 
             self.stop_event.wait(timeout=current_wait)

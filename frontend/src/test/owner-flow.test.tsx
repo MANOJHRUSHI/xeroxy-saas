@@ -202,6 +202,7 @@ describe('Owner & Staff dashboard', () => {
   })
 
   afterEach(() => {
+    vi.unstubAllEnvs()
     vi.useRealTimers()
   })
 
@@ -500,7 +501,8 @@ describe('Owner & Staff dashboard', () => {
     await user.click(screen.getByRole('button', { name: /add device/i }))
 
     expect(await screen.findByText('PAIR-7788-CODE')).toBeInTheDocument()
-    expect(screen.getByText(/python -m xeroxy_agent pair/i)).toBeInTheDocument()
+    expect(screen.getByText(/open the xeroxy print agent app/i)).toBeInTheDocument()
+    expect(screen.queryByText(/python -m xeroxy_agent pair/i)).not.toBeInTheDocument()
     expect(screen.getByText(/expires in 10:00/i)).toBeInTheDocument()
 
     await act(async () => {
@@ -509,6 +511,55 @@ describe('Owner & Staff dashboard', () => {
     expect(screen.getByText(/expires in 09:55/i)).toBeInTheDocument()
     expect(window.sessionStorage.getItem('xeroxy_refresh_token')).toBe('ref-owner')
     expect(JSON.stringify(window.sessionStorage)).not.toContain('PAIR-7788-CODE')
+  })
+
+  it('shows Windows agent download button when VITE_AGENT_DOWNLOAD_URL is set and hides with note when unset', async () => {
+    const user = userEvent.setup()
+    setTokens('acc-owner', 'ref-owner')
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/auth/me')) return jsonResponse(makeStaffOrOwner('SHOP_OWNER'))
+      if (url.endsWith('/owner/shop')) return jsonResponse(DEFAULT_SHOP)
+      if (url.endsWith('/owner/subscription')) return jsonResponse(makeSub())
+      if (url.endsWith('/owner/jobs')) return jsonResponse([])
+      if (url.endsWith('/owner/devices')) return jsonResponse([])
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    // 1. Env var unset -> button hidden, friendly note + 3-step instructions shown
+    vi.stubEnv('VITE_AGENT_DOWNLOAD_URL', '')
+    const { unmount } = renderOwnerApp()
+    const sidebar1 = await screen.findByLabelText('Shop navigation sidebar')
+    await user.click(within(sidebar1).getByRole('button', { name: 'Devices' }))
+
+    expect(
+      await screen.findByText(/download link is not available right now/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('link', { name: /download xeroxy print agent for windows/i }),
+    ).not.toBeInTheDocument()
+    expect(screen.getByText(/1\.|download and install the xeroxy print agent/i)).toBeInTheDocument()
+    expect(screen.getByText(/click add device here and copy the code/i)).toBeInTheDocument()
+    expect(screen.getByText(/paste the code in the app/i)).toBeInTheDocument()
+    expect(screen.queryByText(/python -m xeroxy_agent/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/github/i)).not.toBeInTheDocument()
+    unmount()
+
+    // 2. Env var set -> clear download button shown with URL
+    const downloadUrl =
+      'https://example.supabase.co/storage/v1/object/public/agent-releases/Xeroxy-Agent-Setup.exe'
+    vi.stubEnv('VITE_AGENT_DOWNLOAD_URL', downloadUrl)
+    renderOwnerApp()
+    const sidebar2 = await screen.findByLabelText('Shop navigation sidebar')
+    await user.click(within(sidebar2).getByRole('button', { name: 'Devices' }))
+
+    const downloadLink = await screen.findByRole('link', {
+      name: /download xeroxy print agent for windows/i,
+    })
+    expect(downloadLink).toHaveAttribute('href', downloadUrl)
+    expect(screen.queryByText(/download link is not available right now/i)).not.toBeInTheDocument()
   })
 
   it('validates pricing inputs before PUT and displays subscription plans + demo checkout', async () => {

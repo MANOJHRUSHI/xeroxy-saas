@@ -27,6 +27,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     application.state.limiter = limiter
+    application.state.explicit_settings = settings
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
     application.add_middleware(

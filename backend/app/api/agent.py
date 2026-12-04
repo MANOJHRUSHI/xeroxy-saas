@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_active_agent_device
+from app.core.config import get_settings
 from app.core.rate_limit import get_client_ip, limiter
 from app.db.session import get_db
 from app.models.device import Device
@@ -18,6 +19,7 @@ from app.schemas.agent import (
     AgentNextJobResponse,
     AgentPairRequest,
     AgentPairResponse,
+    AgentVersionResponse,
 )
 from app.services.agent_service import (
     claim_next_agent_job,
@@ -28,6 +30,17 @@ from app.services.agent_service import (
 )
 
 router = APIRouter(prefix="/agent", tags=["Agent Devices"])
+
+
+@router.get("/version", response_model=AgentVersionResponse)
+def agent_version_endpoint(request: Request) -> AgentVersionResponse:
+    """Return latest agent installer version and public download URL for desktop auto-update checks."""
+    explicit = getattr(request.app.state, "explicit_settings", None)
+    resolved = explicit if explicit is not None else get_settings()
+    return AgentVersionResponse(
+        latest_version=resolved.agent_latest_version,
+        download_url=resolved.agent_download_url or None,
+    )
 
 
 @router.post("/pair", response_model=AgentPairResponse)

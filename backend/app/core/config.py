@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     trial_max_devices: int = Field(default=5, ge=1)
     trial_max_jobs_per_month: int | None = Field(default=None, ge=1)
     shop_timezone: str = "Asia/Kolkata"
+    agent_latest_version: str = "0.1.0"
+    agent_download_url: str = ""
 
     # Email service settings (SMTP or HTTP API)
     email_from: str = "no-reply@xeroxy.local"
@@ -119,6 +121,20 @@ class Settings(BaseSettings):
         if not isinstance(value, str):
             return "http://localhost:5173"
         return value.strip().rstrip("/")
+
+    @field_validator("agent_latest_version", mode="before")
+    @classmethod
+    def normalize_agent_latest_version(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "0.1.0"
+        return value.strip()
+
+    @field_validator("agent_download_url", mode="before")
+    @classmethod
+    def normalize_agent_download_url(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        return value.strip()
 
     @field_validator("cors_origins", mode="before")
     @classmethod

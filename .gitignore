@@ -10,3 +10,9 @@ storage/
 *.egg-info/
 dist/
 build/
+*.exe
+agent/dist/
+agent/build/
+agent/build_cache/
+agent/installer/Output/
+agent/*.spec

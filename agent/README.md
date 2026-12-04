@@ -1,14 +1,12 @@
-# Xeroxy Print Shop Desktop Agent
+# Xeroxy Print Agent
 
-Windows desktop companion app (Python 3.11+) that connects a print shop's PC to the Xeroxy SaaS backend, downloads paid & accepted jobs securely, converts documents/images to PDF if needed, and sends them silently to a local printer using SumatraPDF.
+Windows desktop app (GUI + system tray + CLI) that connects a shop's Windows PC to Xeroxy, downloads paid & accepted jobs securely, converts documents/images to PDF if needed, and sends them silently to a local printer using bundled SumatraPDF.
 
-## Prerequisites
+## End-User Installation (Shop Owners)
 
-1. **Python 3.11+** installed on the shop PC.
-2. **SumatraPDF** installed (default expected path: `C:\Program Files\SumatraPDF\SumatraPDF.exe`).
-3. **LibreOffice** installed for `.doc` / `.docx` printing (default expected path: `C:\Program Files\LibreOffice\program\soffice.exe`).
+Download `Xeroxy-Agent-Setup.exe` from the **Devices** tab in your Xeroxy Shop Dashboard, run the installer (`Next`, `Next`, `Finish`), and paste the pairing code shown in the dashboard.
 
-## Setup
+## Developer Setup
 
 ```powershell
 cd agent
@@ -16,49 +14,26 @@ python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
 ```
 
-## Usage
+### Launch Desktop GUI + Tray
 
-### 1. List available printers
+```powershell
+.\.venv\Scripts\python.exe -m xeroxy_agent
+```
+
+### CLI Commands (Still Supported)
 
 ```powershell
 .\.venv\Scripts\python.exe -m xeroxy_agent printers
-```
-
-### 2. Pair this PC with your shop
-
-Ask the shop owner to generate a one-time pairing code from `/owner/devices`, then run:
-
-```powershell
-.\.venv\Scripts\python.exe -m xeroxy_agent pair --printer "HP LaserJet Pro"
-```
-
-It will prompt for your server URL (must be `https://...`, or `http://localhost:...` for local testing) and the pairing code. The returned device token is stored securely in Windows Credential Manager (`keyring`) and is never written in plaintext to disk or logs.
-
-### 3. Run the print agent
-
-```powershell
+.\.venv\Scripts\python.exe -m xeroxy_agent pair --server-url "https://..." --pairing-code "..." --printer "HP LaserJet Pro"
 .\.venv\Scripts\python.exe -m xeroxy_agent run
 ```
 
-Optional overrides:
-- `--printer "Printer Name"`
-- `--sumatra-path "C:\Path\To\SumatraPDF.exe"`
-- `--libreoffice-path "C:\Path\To\soffice.exe"`
+Configuration, crash-recovery state, and rotating logs (`logs\agent.log`) live under `%LOCALAPPDATA%\XeroxyAgent`. Device credentials stay in Windows Credential Manager (`keyring`).
 
-Configuration and rotating logs (`logs\agent.log`) live under `%LOCALAPPDATA%\XeroxyAgent`. Press `Ctrl+C` for graceful shutdown.
+## Building the Windows Installer
 
-## Building a Single `.exe` with PyInstaller
-
-To package the agent as a standalone Windows executable (`xeroxy-agent.exe`):
+See `docs/AGENT_RELEASE.md` for full release steps, or run:
 
 ```powershell
-.\.venv\Scripts\pip.exe install pyinstaller
-.\.venv\Scripts\pyinstaller.exe --onefile --name xeroxy-agent --hidden-import keyring.backends.Windows xeroxy_agent\__main__.py
-```
-
-The single executable will be output at `dist\xeroxy-agent.exe`. Run it with:
-
-```powershell
-.\dist\xeroxy-agent.exe pair --printer "HP LaserJet Pro"
-.\dist\xeroxy-agent.exe run
+.\build_installer.ps1 -ServerUrl "https://your-production-api-url"
 ```

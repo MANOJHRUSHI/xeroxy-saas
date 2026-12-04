@@ -7,6 +7,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import keyring
+from keyring.errors import PasswordDeleteError
 
 from xeroxy_agent.logging_utils import TokenRedactingFilter
 
@@ -53,11 +54,79 @@ def validate_server_url(url: str) -> str:
     return cleaned
 
 
+def get_bundle_roots() -> list[Path]:
+    """Return directories where bundled companion binaries (e.g. SumatraPDF.exe) may live."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(candidate: Optional[Path]) -> None:
+        if candidate is None:
+            return
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        _add(Path(meipass))
+    if getattr(sys, "frozen", False):
+        _add(Path(sys.executable).parent)
+        _add(Path(sys.executable).parent / "_internal")
+    pkg_root = Path(__file__).resolve().parents[1]
+    _add(pkg_root)
+    return roots
+
+
+def resolve_sumatra_candidates(configured_path: Optional[str] = None) -> list[Path]:
+    """Return SumatraPDF.exe search paths: bundled app folder copies first, then configured/system paths."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _append(path: Path) -> None:
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(path)
+
+    for root in get_bundle_roots():
+        _append(root / "SumatraPDF.exe")
+        _append(root / "tools" / "SumatraPDF.exe")
+        _append(root / "vendor" / "sumatra" / "SumatraPDF.exe")
+
+    if configured_path and configured_path.strip():
+        _append(Path(configured_path.strip()))
+
+    for sys_candidate in DEFAULT_SUMATRA_CANDIDATES:
+        _append(Path(sys_candidate))
+
+    return candidates
+
+
+def resolve_sumatra_executable(configured_path: Optional[str] = None) -> Path:
+    """Resolve SumatraPDF.exe preferring bundled copy inside the app folder before system installs."""
+    for candidate in resolve_sumatra_candidates(configured_path):
+        if candidate.is_file():
+            return candidate
+    attempted = configured_path or DEFAULT_SUMATRA_CANDIDATES[0]
+    raise ConfigError(
+        f"SumatraPDF executable not found at '{attempted}'. "
+        "Reinstall Xeroxy Print Agent, install SumatraPDF, or pass --sumatra-path."
+    )
+
+
 def _detect_default_path(candidates: list[str], fallback: str) -> str:
     for item in candidates:
         if Path(item).is_file():
             return item
     return fallback
+
+
+def _detect_default_sumatra_path() -> str:
+    try:
+        return str(resolve_sumatra_executable(None))
+    except ConfigError:
+        return DEFAULT_SUMATRA_CANDIDATES[0]
 
 
 class TokenStore:
@@ -75,16 +144,21 @@ class TokenStore:
             TokenRedactingFilter.register_secret(token)
         return token
 
+    @staticmethod
+    def delete_token() -> None:
+        try:
+            keyring.delete_password(KEYRING_SERVICE, KEYRING_USERNAME)
+        except PasswordDeleteError:
+            pass
+        except Exception:
+            pass
+
 
 @dataclass
 class AgentConfig:
     server_url: str = ""
     default_printer: Optional[str] = None
-    sumatra_pdf_path: str = field(
-        default_factory=lambda: _detect_default_path(
-            DEFAULT_SUMATRA_CANDIDATES, DEFAULT_SUMATRA_CANDIDATES[0]
-        )
-    )
+    sumatra_pdf_path: str = field(default_factory=_detect_default_sumatra_path)
     libreoffice_path: str = field(
         default_factory=lambda: _detect_default_path(
             DEFAULT_LIBREOFFICE_CANDIDATES, DEFAULT_LIBREOFFICE_CANDIDATES[0]
@@ -134,7 +208,7 @@ class AgentConfig:
             default_printer=raw.get("default_printer"),
             sumatra_pdf_path=raw.get(
                 "sumatra_pdf_path",
-                _detect_default_path(DEFAULT_SUMATRA_CANDIDATES, DEFAULT_SUMATRA_CANDIDATES[0]),
+                _detect_default_sumatra_path(),
             ),
             libreoffice_path=raw.get(
                 "libreoffice_path",
@@ -146,13 +220,7 @@ class AgentConfig:
         )
 
     def require_sumatra_path(self) -> Path:
-        path = Path(self.sumatra_pdf_path)
-        if not self.sumatra_pdf_path or not path.is_file():
-            raise ConfigError(
-                f"SumatraPDF executable not found at '{self.sumatra_pdf_path}'. "
-                "Install SumatraPDF or pass --sumatra-path."
-            )
-        return path
+        return resolve_sumatra_executable(self.sumatra_pdf_path)
 
     def require_libreoffice_path(self) -> Path:
         path = Path(self.libreoffice_path)

@@ -3,7 +3,7 @@
 Multi-tenant print shop platform with:
 - `backend/`: FastAPI + SQLAlchemy 2 + Alembic API (`SQLite` locally, `PostgreSQL` in production)
 - `frontend/`: React 18 + Vite + TypeScript + Tailwind CSS web app
-- `agent/`: Windows shop PC print agent CLI
+- `agent/`: Windows shop PC print agent (desktop GUI, system tray, and CLI)
 
 ## Local Development
 
@@ -66,6 +66,8 @@ Copy `backend/.env.example` and configure real secrets in your host environment 
 | `EMAIL_FROM` | No | `no-reply@xeroxy.local` | Sender address for transactional emails. |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS` | If using SMTP | — | SMTP relay settings. |
 | `EMAIL_API_URL`, `EMAIL_API_KEY` | If using HTTP email | — | Optional HTTP email API endpoint and key. |
+| `AGENT_LATEST_VERSION` | No | `0.1.0` | Latest Windows Print Agent version returned by `GET /agent/version`. |
+| `AGENT_DOWNLOAD_URL` | No | — | Public installer download URL returned by `GET /agent/version` for auto-updates. |
 
 ### Frontend (Vercel)
 
@@ -81,3 +83,4 @@ Copy `frontend/.env.example`:
 | --- | --- | --- | --- |
 | `VITE_API_URL` | Yes in Prod | `http://localhost:8000` | Public backend API base URL (no trailing slash). |
 | `VITE_MAX_UPLOAD_MB` | No | `20` | Client-side max upload size check (match backend `MAX_UPLOAD_MB`). |
+| `VITE_AGENT_DOWNLOAD_URL` | No | — | Public download URL for `Xeroxy-Agent-Setup.exe` on the owner Devices page. |

@@ -36,6 +36,22 @@ function formatCountdown(secondsRemaining: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
 }
 
+function getSafeAgentDownloadUrl(): string {
+  const raw = (import.meta.env.VITE_AGENT_DOWNLOAD_URL || '').trim()
+  if (!raw) {
+    return ''
+  }
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString()
+    }
+    return ''
+  } catch {
+    return ''
+  }
+}
+
 export interface OwnerDevicesTabProps {
   isOwner: boolean
   subscription: SubscriptionDetailResponse | undefined
@@ -139,6 +155,7 @@ export function OwnerDevicesTab({
   const secondsLeft = createdPairing
     ? Math.max(0, Math.floor((Date.parse(createdPairing.pairing_expires_at) - nowMs) / 1000))
     : 0
+  const agentDownloadUrl = getSafeAgentDownloadUrl()
 
   return (
     <div className="space-y-4">
@@ -159,6 +176,37 @@ export function OwnerDevicesTab({
           Refresh
         </Button>
       </div>
+
+      <Card
+        title="Windows Print Agent Setup"
+        subtitle="Install the desktop app on your shop Windows PC to print accepted jobs automatically."
+      >
+        <div className="space-y-3">
+          {agentDownloadUrl ? (
+            <div>
+              <a
+                href={agentDownloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[44px] items-center justify-center rounded-control bg-primary px-4 py-2 text-sm font-semibold text-white shadow-soft transition-colors hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
+              >
+                Download Xeroxy Print Agent for Windows
+              </a>
+            </div>
+          ) : (
+            <Alert variant="info">
+              The Windows Print Agent download link is not available right now. Contact your
+              administrator if you need the installer file.
+            </Alert>
+          )}
+
+          <ol className="list-inside list-decimal space-y-1 text-xs text-ink-muted">
+            <li>Download and install the Xeroxy Print Agent on your shop Windows PC.</li>
+            <li>Click Add device here and copy the code.</li>
+            <li>Paste the code in the app and pick your default printer.</li>
+          </ol>
+        </div>
+      </Card>
 
       {isOwner ? (
         <Card title="Add device" subtitle="Create a one-time 10-minute pairing code for a shop PC.">
@@ -220,11 +268,9 @@ export function OwnerDevicesTab({
               </div>
 
               <ol className="list-inside list-decimal space-y-1 text-xs text-ink-muted">
-                <li>Open a terminal on your shop Windows PC.</li>
-                <li>
-                  Run <code className="font-mono font-semibold text-ink">python -m xeroxy_agent pair</code>
-                </li>
-                <li>Paste your server URL and this pairing code before the timer runs out.</li>
+                <li>Download and install the Xeroxy Print Agent if you have not already.</li>
+                <li>Open the Xeroxy Print Agent app on your shop Windows PC.</li>
+                <li>Paste this pairing code in the app before the timer runs out.</li>
               </ol>
             </div>
           ) : null}

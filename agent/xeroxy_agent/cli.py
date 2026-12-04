@@ -7,40 +7,25 @@ from xeroxy_agent.client import AgentApiClient
 from xeroxy_agent.config import AgentConfig, ConfigError, TokenStore, validate_server_url
 from xeroxy_agent.logging_utils import setup_logging
 from xeroxy_agent.printers import list_printers
+from xeroxy_agent.service import pair_device
 from xeroxy_agent.state import AgentStateStore
 from xeroxy_agent.worker import AgentRunner
 
 
 def _cmd_pair(args: argparse.Namespace) -> int:
-    config = AgentConfig.load()
-    setup_logging(config.logs_dir)
-
     server_url = args.server_url or input("Server URL (https://... or http://localhost:...): ").strip()
     pairing_code = args.pairing_code or input("One-time pairing code: ").strip()
 
-    validated_url = validate_server_url(server_url)
-    client = AgentApiClient(validated_url)
-    try:
-        result = client.pair(pairing_code)
-    finally:
-        client.close()
-
-    token = result["device_token"]
-    TokenStore.save_token(token)
-
-    config.server_url = validated_url
-    config.device_id = result.get("device_id")
-    config.device_code = result.get("device_code")
-    if args.printer:
-        config.default_printer = args.printer
-    if args.sumatra_path:
-        config.sumatra_pdf_path = args.sumatra_path
-    if args.libreoffice_path:
-        config.libreoffice_path = args.libreoffice_path
-    config.save()
+    paired = pair_device(
+        server_url=server_url,
+        pairing_code=pairing_code,
+        printer=args.printer,
+        sumatra_path=args.sumatra_path,
+        libreoffice_path=args.libreoffice_path,
+    )
 
     print(
-        f"Paired device '{result.get('name')}' ({result.get('device_code')}). "
+        f"Paired device '{paired.name}' ({paired.device_code}). "
         "Device token stored securely in system keyring."
     )
     return 0
@@ -108,8 +93,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="xeroxy_agent", description="Xeroxy Print Shop Agent CLI")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(prog="xeroxy_agent", description="Xeroxy Print Shop Agent")
+    parser.add_argument(
+        "--minimized",
+        action="store_true",
+        help="Start desktop GUI minimized to the system tray when already paired",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
 
     pair_p = sub.add_parser("pair", help="Pair this shop PC with a Xeroxy pairing code")
     pair_p.add_argument("--server-url", help="Backend API base URL (HTTPS required except localhost)")
@@ -125,6 +115,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--libreoffice-path", help="Override LibreOffice soffice.exe path")
 
     sub.add_parser("printers", help="List installed printers on this machine")
+
+    gui_p = sub.add_parser("gui", help="Launch the Xeroxy desktop app and system tray icon")
+    gui_p.add_argument(
+        "--minimized",
+        action="store_true",
+        help="Start minimized to the system tray if paired",
+    )
     return parser
 
 
@@ -132,6 +129,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command is None or args.command == "gui":
+            from xeroxy_agent.gui import run_gui_app
+
+            return run_gui_app(start_minimized=bool(getattr(args, "minimized", False)))
         if args.command == "pair":
             return _cmd_pair(args)
         if args.command == "printers":

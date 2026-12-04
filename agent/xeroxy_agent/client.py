@@ -142,6 +142,15 @@ class AgentApiClient:
     def close(self) -> None:
         self._client.close()
 
+    def get_version(self) -> dict[str, Any]:
+        url = self._build_url("/agent/version")
+        try:
+            res = self._client.get(url)
+        except httpx.RequestError as exc:
+            raise AgentTransientError(str(exc)) from exc
+        self._check_response(res)
+        return res.json()
+
     def pair(self, pairing_code: str) -> dict[str, Any]:
         url = self._build_url("/agent/pair")
         try:

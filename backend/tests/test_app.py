@@ -135,3 +135,36 @@ def test_session_and_alembic_normalize_postgres_to_psycopg() -> None:
 
     env_py = Path(__file__).resolve().parents[1] / "alembic" / "env.py"
     assert "normalize_database_url" in env_py.read_text(encoding="utf-8")
+
+
+def test_agent_version_endpoint_returns_env_values_and_is_public(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import get_settings
+
+    # Default response when env vars are unset (no auth needed)
+    monkeypatch.delenv("AGENT_LATEST_VERSION", raising=False)
+    monkeypatch.delenv("AGENT_DOWNLOAD_URL", raising=False)
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as client:
+            res = client.get("/agent/version")
+            assert res.status_code == 200
+            assert res.json() == {"latest_version": "0.1.0", "download_url": None}
+
+        # Configured env values returned cleanly
+        custom_settings = Settings(
+            _env_file=None,
+            agent_latest_version="0.2.5",
+            agent_download_url="https://example.supabase.co/storage/v1/object/public/agent-releases/Xeroxy-Agent-Setup.exe",
+        )
+        custom_app = create_app(custom_settings)
+        with TestClient(custom_app) as custom_client:
+            res_custom = custom_client.get("/agent/version")
+            assert res_custom.status_code == 200
+            assert res_custom.json() == {
+                "latest_version": "0.2.5",
+                "download_url": "https://example.supabase.co/storage/v1/object/public/agent-releases/Xeroxy-Agent-Setup.exe",
+            }
+    finally:
+        get_settings.cache_clear()
