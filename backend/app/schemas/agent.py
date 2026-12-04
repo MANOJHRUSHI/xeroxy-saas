@@ -134,3 +134,4 @@ class AgentJobResultResponse(BaseModel):
 class AgentVersionResponse(BaseModel):
     latest_version: str
     download_url: Optional[str] = None
+    download_sha256: Optional[str] = None

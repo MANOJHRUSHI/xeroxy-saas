@@ -40,6 +40,7 @@ def agent_version_endpoint(request: Request) -> AgentVersionResponse:
     return AgentVersionResponse(
         latest_version=resolved.agent_latest_version,
         download_url=resolved.agent_download_url or None,
+        download_sha256=resolved.agent_download_sha256 or None,
     )
 
 

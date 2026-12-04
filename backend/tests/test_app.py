@@ -145,18 +145,25 @@ def test_agent_version_endpoint_returns_env_values_and_is_public(
     # Default response when env vars are unset (no auth needed)
     monkeypatch.delenv("AGENT_LATEST_VERSION", raising=False)
     monkeypatch.delenv("AGENT_DOWNLOAD_URL", raising=False)
+    monkeypatch.delenv("AGENT_DOWNLOAD_SHA256", raising=False)
     get_settings.cache_clear()
     try:
         with TestClient(app) as client:
             res = client.get("/agent/version")
             assert res.status_code == 200
-            assert res.json() == {"latest_version": "0.1.0", "download_url": None}
+            assert res.json() == {
+                "latest_version": "0.1.0",
+                "download_url": None,
+                "download_sha256": None,
+            }
 
-        # Configured env values returned cleanly
+        sample_sha256 = "A" * 64
+        # Configured env values returned cleanly (SHA256 normalized to lowercase)
         custom_settings = Settings(
             _env_file=None,
             agent_latest_version="0.2.5",
             agent_download_url="https://example.supabase.co/storage/v1/object/public/agent-releases/Xeroxy-Agent-Setup.exe",
+            agent_download_sha256=sample_sha256,
         )
         custom_app = create_app(custom_settings)
         with TestClient(custom_app) as custom_client:
@@ -165,6 +172,10 @@ def test_agent_version_endpoint_returns_env_values_and_is_public(
             assert res_custom.json() == {
                 "latest_version": "0.2.5",
                 "download_url": "https://example.supabase.co/storage/v1/object/public/agent-releases/Xeroxy-Agent-Setup.exe",
+                "download_sha256": sample_sha256.lower(),
             }
+
+        with pytest.raises(ValidationError, match="AGENT_DOWNLOAD_SHA256"):
+            Settings(_env_file=None, agent_download_sha256="not-a-valid-sha256")
     finally:
         get_settings.cache_clear()

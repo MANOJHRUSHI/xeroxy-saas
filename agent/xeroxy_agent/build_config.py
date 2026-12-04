@@ -38,7 +38,7 @@ def load_build_config(config_file: Path | None = None) -> BuildConfig:
     for path in candidates:
         if path and path.is_file():
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
                 url = str(raw.get("default_server_url") or "").strip().rstrip("/")
                 if url:
                     return BuildConfig(default_server_url=url)

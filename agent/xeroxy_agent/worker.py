@@ -53,6 +53,7 @@ class AgentRunner:
         self.idle_poll_interval = idle_poll_interval
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
+        self.is_printing = threading.Event()
         self.on_status_change = on_status_change
         self.is_online: bool = False
         self.auth_revoked: bool = False
@@ -80,6 +81,10 @@ class AgentRunner:
     @property
     def is_paused(self) -> bool:
         return self.pause_event.is_set()
+
+    @property
+    def is_job_printing(self) -> bool:
+        return self.is_printing.is_set()
 
     def pause(self) -> None:
         self.pause_event.set()
@@ -222,6 +227,8 @@ class AgentRunner:
             ]
 
         self.state.start_job(job_id, retry_count=server_retry)
+        self.is_printing.set()
+        self._notify_status()
         work_dir = Path(tempfile.mkdtemp(prefix="xeroxy_job_"))
         try:
             for item in items:
@@ -281,7 +288,9 @@ class AgentRunner:
             self.last_error = format_user_error(exc)
             self._notify_status()
         finally:
+            self.is_printing.clear()
             shutil.rmtree(work_dir, ignore_errors=True)
+            self._notify_status()
 
     def compute_next_wait_on_error(self) -> float:
         self._poll_error_streak += 1

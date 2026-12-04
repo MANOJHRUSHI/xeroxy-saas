@@ -54,5 +54,13 @@ What `build_installer.ps1` does:
 2. **Backend (Render):**
    - Set `AGENT_LATEST_VERSION` to the released version (e.g., `0.2.0`).
    - Set `AGENT_DOWNLOAD_URL` to the public Supabase Storage URL above.
+   - Set `AGENT_DOWNLOAD_SHA256` to the exact 64-character SHA256 checksum printed by `build_installer.ps1`.
 
-Running desktop agents check `GET /agent/version` on startup and every 6 hours, showing an **Update available** action when `AGENT_LATEST_VERSION` is newer than the installed agent version.
+Running desktop agents check `GET /agent/version` on startup and every 6 hours, showing an **Update available** action when `AGENT_LATEST_VERSION` is newer than the installed agent version. Before launching an update, the agent verifies the downloaded `.exe` against `AGENT_DOWNLOAD_SHA256` and waits if a print job is currently active.
+
+## 6. Manual Single-Instance Check (Windows)
+
+To verify single-instance enforcement after installing:
+1. Launch **Xeroxy Print Agent** from the Start menu and keep it open (or minimized to the system tray).
+2. Launch **Xeroxy Print Agent** a second time from the Start menu or `XeroxyAgent.exe`.
+3. Confirm no duplicate window or second tray icon appears and the existing window is focused instead.

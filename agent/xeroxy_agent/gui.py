@@ -1,7 +1,5 @@
-import ctypes
 import logging
 from pathlib import Path
-import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -19,11 +17,13 @@ from xeroxy_agent.service import (
     unpair_device,
     update_default_printer,
 )
+from xeroxy_agent.single_instance import acquire_single_instance
 from xeroxy_agent.state import AgentStateStore
 from xeroxy_agent.tray import AgentTrayController, create_tray_icon_image
 from xeroxy_agent.updater import (
     AUTO_UPDATE_INTERVAL_SECONDS,
     UpdateInfo,
+    can_apply_update,
     check_for_update,
     download_installer,
     launch_installer,
@@ -50,25 +50,6 @@ COLOR_ERROR_BG = "#FEF2F2"
 COLOR_ERROR_FG = "#991B1B"
 
 logger = logging.getLogger("xeroxy_agent.gui")
-
-
-def _acquire_app_mutex() -> Optional[int]:
-    """Acquire named Windows mutex so the installer detects running instances cleanly."""
-    if sys.platform != "win32":
-        return None
-    try:
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
-        return int(handle) if handle else None
-    except Exception:
-        return None
-
-
-def _release_app_mutex(handle: Optional[int]) -> None:
-    if handle and sys.platform == "win32":
-        try:
-            ctypes.windll.kernel32.CloseHandle(handle)
-        except Exception:
-            pass
 
 
 class XeroxyAgentApp:
@@ -111,10 +92,17 @@ class XeroxyAgentApp:
         self.tray.start()
 
         if self.is_paired():
-            self.start_worker()
-            self.show_screen("status")
-            if self.start_minimized and self.tray.is_running:
-                self.root.withdraw()
+            if (self.config.default_printer or "").strip():
+                self.start_worker()
+                self.show_screen("status")
+                if self.start_minimized and self.tray.is_running:
+                    self.root.withdraw()
+            else:
+                self.show_screen("settings")
+                self._show_settings_message(
+                    "Please choose a Windows printer and click Save Printer to start printing.",
+                    is_error=True,
+                )
         else:
             self.show_screen("pair")
 
@@ -595,22 +583,18 @@ class XeroxyAgentApp:
         values = printers if printers else []
 
         self.pair_printer_combo["values"] = values
-        current_pair = self.pair_printer_var.get()
-        if current_pair in values:
+        current_pair = self.pair_printer_var.get().strip()
+        if current_pair and current_pair in values:
             self.pair_printer_var.set(current_pair)
         elif self.config.default_printer and self.config.default_printer in values:
             self.pair_printer_var.set(self.config.default_printer)
-        elif values:
-            self.pair_printer_var.set(values[0])
         else:
             self.pair_printer_var.set("")
 
         self.settings_printer_combo["values"] = values
-        current_setting = self.config.default_printer or ""
-        if current_setting in values:
+        current_setting = (self.config.default_printer or "").strip()
+        if current_setting and current_setting in values:
             self.settings_printer_var.set(current_setting)
-        elif values:
-            self.settings_printer_var.set(values[0])
         else:
             self.settings_printer_var.set("")
 
@@ -653,6 +637,9 @@ class XeroxyAgentApp:
         if not code:
             self._show_pair_error("Please enter the pairing code from your Xeroxy dashboard.")
             return
+        if not printer:
+            self._show_pair_error("Please choose a Windows printer before connecting.")
+            return
 
         self.pair_error_lbl.pack_forget()
         self._pairing_in_progress = True
@@ -687,34 +674,33 @@ class XeroxyAgentApp:
         self.pair_submit_btn.configure(state="normal", text="Connect & Start Printing")
         self._show_pair_error(message)
 
+    def _show_settings_message(self, text: str, *, is_error: bool = False) -> None:
+        self.settings_msg_lbl.configure(
+            text=text,
+            fg=COLOR_ERROR_FG if is_error else COLOR_SUCCESS_FG,
+            bg=COLOR_ERROR_BG if is_error else COLOR_SUCCESS_BG,
+        )
+        self.settings_msg_lbl.pack(fill="x", pady=(0, 8))
+
     def _on_save_printer(self) -> None:
         chosen = self.settings_printer_var.get().strip()
         if not chosen:
-            self.settings_msg_lbl.configure(
-                text="No Windows printer found. Connect a printer and click Refresh.",
-                fg=COLOR_ERROR_FG,
-                bg=COLOR_ERROR_BG,
+            self._show_settings_message(
+                "No Windows printer selected. Connect a printer, click Refresh, and pick one from the list.",
+                is_error=True,
             )
-            self.settings_msg_lbl.pack(fill="x", pady=(0, 8))
             return
         try:
             self.config = update_default_printer(chosen)
             if self._runner is not None:
                 self._runner.config.default_printer = self.config.default_printer
-            self.settings_msg_lbl.configure(
-                text=f"Default printer saved: {chosen}",
-                fg=COLOR_SUCCESS_FG,
-                bg=COLOR_SUCCESS_BG,
-            )
-            self.settings_msg_lbl.pack(fill="x", pady=(0, 8))
+            elif self.is_paired():
+                self.start_worker()
+            self._show_settings_message(f"Default printer saved: {chosen}", is_error=False)
             self.refresh_status_view()
+            self.tray.refresh()
         except Exception as exc:
-            self.settings_msg_lbl.configure(
-                text=format_user_error(exc),
-                fg=COLOR_ERROR_FG,
-                bg=COLOR_ERROR_BG,
-            )
-            self.settings_msg_lbl.pack(fill="x", pady=(0, 8))
+            self._show_settings_message(format_user_error(exc), is_error=True)
 
     def _on_unpair_clicked(self) -> None:
         confirmed = messagebox.askyesno(
@@ -735,12 +721,8 @@ class XeroxyAgentApp:
         token = TokenStore.load_token()
         if not token or not self.config.server_url:
             return
-
-        if not self.config.default_printer:
-            printers = list_printers()
-            if printers:
-                self.config.default_printer = printers[0]
-                self.config.save()
+        if not (self.config.default_printer or "").strip():
+            return
 
         client = AgentApiClient(
             self.config.server_url,
@@ -888,24 +870,48 @@ class XeroxyAgentApp:
             return
         if not self._update_info or not self._update_info.download_url:
             return
+        if not can_apply_update(self._runner):
+            messagebox.showwarning(
+                "Print Job in Progress",
+                "A print job is currently printing. Wait for it to finish before updating.",
+                parent=self.root,
+            )
+            return
 
         url = self._update_info.download_url
+        expected_sha256 = self._update_info.download_sha256 or ""
+        was_paused = self._runner.is_paused if self._runner is not None else True
+        if self._runner is not None and not was_paused:
+            self._runner.pause()
+
+        if not can_apply_update(self._runner):
+            if self._runner is not None and not was_paused:
+                self._runner.resume()
+            messagebox.showwarning(
+                "Print Job in Progress",
+                "A print job is currently printing. Wait for it to finish before updating.",
+                parent=self.root,
+            )
+            return
+
         self._updating_in_progress = True
         self.update_btn.configure(state="disabled", text="Downloading...")
 
         def _download() -> None:
             try:
-                installer_path = download_installer(url)
-                launch_installer(installer_path)
+                installer_path = download_installer(url, expected_sha256=expected_sha256)
+                launch_installer(installer_path, runner=self._runner)
                 self.root.after(0, self.quit_app)
             except Exception as exc:
                 msg = format_user_error(exc)
-                self.root.after(0, lambda: self._on_update_failed(msg))
+                self.root.after(0, lambda: self._on_update_failed(msg, restore_resume=not was_paused))
 
         threading.Thread(target=_download, name="xeroxy-update-download", daemon=True).start()
 
-    def _on_update_failed(self, msg: str) -> None:
+    def _on_update_failed(self, msg: str, *, restore_resume: bool = False) -> None:
         self._updating_in_progress = False
+        if restore_resume and self._runner is not None and self._runner.is_paused:
+            self._runner.resume()
         self.update_btn.configure(state="normal", text="Update now")
         messagebox.showerror("Update Failed", msg, parent=self.root)
 
@@ -935,11 +941,13 @@ class XeroxyAgentApp:
 
 def run_gui_app(*, start_minimized: bool = False) -> int:
     """Launch the Xeroxy Print Agent desktop GUI and system tray icon."""
-    mutex_handle = _acquire_app_mutex()
+    guard = acquire_single_instance(MUTEX_NAME, APP_TITLE)
+    if guard.already_running:
+        return 0
     try:
         root = tk.Tk()
         XeroxyAgentApp(root, start_minimized=start_minimized)
         root.mainloop()
         return 0
     finally:
-        _release_app_mutex(mutex_handle)
+        guard.release()

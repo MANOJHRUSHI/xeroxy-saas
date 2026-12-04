@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
     Builds XeroxyAgent.exe (PyInstaller) with bundled SumatraPDF portable and packages
-    Xeroxy-Agent-Setup.exe via Inno Setup in one command.
+    Xeroxy-Agent-Setup.exe via Inno Setup in one command. Works from any working directory.
 #>
 param(
     [string]$ServerUrl = $env:XEROXY_AGENT_API_URL,
-    [string]$SumatraZipUrl = "https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64.zip"
+    [string]$SumatraZipUrl = "https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64.zip",
+    [string]$ConfigOnlyOut = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,35 +18,64 @@ $DistDir = Join-Path $AgentDir "dist"
 $PyInstallerOutDir = Join-Path $DistDir "XeroxyAgent"
 $InstallerOutDir = Join-Path $DistDir "installer"
 $BuildConfigPath = Join-Path $AgentDir "xeroxy_agent\build_config.json"
+$EntryScriptPath = Join-Path $AgentDir "launcher.py"
 $IconPath = Join-Path $DistDir "xeroxy-agent.ico"
 $IssPath = Join-Path $AgentDir "installer\xeroxy-agent.iss"
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+function Write-BuildConfigFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$Url
+    )
+    $CleanUrl = $Url.Trim().TrimEnd("/")
+    if ($CleanUrl -and $CleanUrl -notmatch "^https://") {
+        Write-Warning "ServerUrl '$CleanUrl' does not use https://. Ensure this is intended."
+    }
+    $Payload = ([ordered]@{ default_server_url = $CleanUrl } | ConvertTo-Json) + "`n"
+    $ParentDir = Split-Path -Parent $TargetPath
+    if ($ParentDir) {
+        New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
+    }
+    [System.IO.File]::WriteAllText($TargetPath, $Payload, $Utf8NoBom)
+    return $CleanUrl
+}
+
+if ($ConfigOnlyOut -and $ConfigOnlyOut.Trim()) {
+    $ResolvedUrl = if ($ServerUrl -and $ServerUrl.Trim()) {
+        $ServerUrl
+    } else {
+        (Get-Content -Path $BuildConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json).default_server_url
+    }
+    $WrittenUrl = Write-BuildConfigFile -TargetPath $ConfigOnlyOut -Url $ResolvedUrl
+    Write-Host "Wrote UTF-8 (no BOM) build_config.json to $ConfigOnlyOut ($WrittenUrl)"
+    exit 0
+}
 
 if (-not (Test-Path $VenvPython)) {
     throw "Agent virtual environment not found at $VenvPython. Create it and install requirements.txt first."
 }
-
-# Read version from xeroxy_agent/__init__.py
-$Version = & $VenvPython -c "import sys; sys.path.insert(0, r'$AgentDir'); import xeroxy_agent; print(xeroxy_agent.__version__)"
-$Version = $Version.Trim()
-if (-not $Version) {
-    throw "Could not determine xeroxy_agent.__version__."
+if (-not (Test-Path $EntryScriptPath)) {
+    throw "PyInstaller entry script not found at $EntryScriptPath."
 }
-Write-Host "Building Xeroxy Print Agent v$Version..." -ForegroundColor Cyan
 
-# Ensure PyInstaller and pystray are available in the build venv
-& $VenvPython -m pip install -r (Join-Path $AgentDir "requirements.txt") "pyinstaller>=6.0.0"
-
-# Optionally update build_config.json for this build, restoring afterward
-$OriginalBuildConfig = Get-Content -Path $BuildConfigPath -Raw -Encoding UTF8
+Push-Location $AgentDir
+$OriginalBuildConfigBytes = [System.IO.File]::ReadAllBytes($BuildConfigPath)
 try {
+    # Read version from xeroxy_agent/__init__.py
+    $Version = & $VenvPython -c "import sys; sys.path.insert(0, r'$AgentDir'); import xeroxy_agent; print(xeroxy_agent.__version__)"
+    $Version = $Version.Trim()
+    if (-not $Version) {
+        throw "Could not determine xeroxy_agent.__version__."
+    }
+    Write-Host "Building Xeroxy Print Agent v$Version..." -ForegroundColor Cyan
+
+    # Ensure PyInstaller and pystray are available in the build venv
+    & $VenvPython -m pip install -r (Join-Path $AgentDir "requirements.txt") "pyinstaller>=6.0.0"
+
     if ($ServerUrl -and $ServerUrl.Trim()) {
-        $CleanServerUrl = $ServerUrl.Trim().TrimEnd("/")
-        if ($CleanServerUrl -notmatch "^https://") {
-            Write-Warning "ServerUrl '$CleanServerUrl' does not use https://. Ensure this is intended."
-        }
-        $ConfigJson = @{ default_server_url = $CleanServerUrl } | ConvertTo-Json
-        Set-Content -Path $BuildConfigPath -Value $ConfigJson -Encoding UTF8
-        Write-Host "Embedded default server URL: $CleanServerUrl" -ForegroundColor Cyan
+        $EmbeddedUrl = Write-BuildConfigFile -TargetPath $BuildConfigPath -Url $ServerUrl
+        Write-Host "Embedded default server URL: $EmbeddedUrl" -ForegroundColor Cyan
     }
 
     # Prepare SumatraPDF portable binary inside build cache
@@ -81,13 +111,15 @@ try {
         --windowed `
         --name "XeroxyAgent" `
         --icon "$IconPath" `
+        --paths "$AgentDir" `
+        --collect-submodules "xeroxy_agent" `
         --distpath "$DistDir" `
         --workpath "$WorkDir" `
         --specpath "$WorkDir" `
         --hidden-import "keyring.backends.Windows" `
         --hidden-import "pystray._win32" `
         --add-data "$BuildConfigPath;xeroxy_agent" `
-        (Join-Path $AgentDir "xeroxy_agent\__main__.py")
+        "$EntryScriptPath"
 
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE."
@@ -134,5 +166,6 @@ try {
     Write-Host "SHA256: $Hash"
 }
 finally {
-    Set-Content -Path $BuildConfigPath -Value $OriginalBuildConfig -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllBytes($BuildConfigPath, $OriginalBuildConfigBytes)
+    Pop-Location
 }

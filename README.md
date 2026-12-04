@@ -68,6 +68,7 @@ Copy `backend/.env.example` and configure real secrets in your host environment 
 | `EMAIL_API_URL`, `EMAIL_API_KEY` | If using HTTP email | — | Optional HTTP email API endpoint and key. |
 | `AGENT_LATEST_VERSION` | No | `0.1.0` | Latest Windows Print Agent version returned by `GET /agent/version`. |
 | `AGENT_DOWNLOAD_URL` | No | — | Public installer download URL returned by `GET /agent/version` for auto-updates. |
+| `AGENT_DOWNLOAD_SHA256` | No | — | Expected 64-char SHA256 hex checksum of the installer for auto-update verification. |
 
 ### Frontend (Vercel)
 

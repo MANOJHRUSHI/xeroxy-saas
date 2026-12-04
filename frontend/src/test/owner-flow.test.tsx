@@ -535,8 +535,9 @@ describe('Owner & Staff dashboard', () => {
     await user.click(within(sidebar1).getByRole('button', { name: 'Devices' }))
 
     expect(
-      await screen.findByText(/download link is not available right now/i),
+      await screen.findByText(/download is not set up on this site yet/i),
     ).toBeInTheDocument()
+    expect(screen.queryByText(/administrator/i)).not.toBeInTheDocument()
     expect(
       screen.queryByRole('link', { name: /download xeroxy print agent for windows/i }),
     ).not.toBeInTheDocument()
@@ -559,7 +560,7 @@ describe('Owner & Staff dashboard', () => {
       name: /download xeroxy print agent for windows/i,
     })
     expect(downloadLink).toHaveAttribute('href', downloadUrl)
-    expect(screen.queryByText(/download link is not available right now/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/not set up on this site yet/i)).not.toBeInTheDocument()
   })
 
   it('validates pricing inputs before PUT and displays subscription plans + demo checkout', async () => {

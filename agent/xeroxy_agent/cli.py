@@ -62,11 +62,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise ConfigError("Device token not found in keyring. Run `python -m xeroxy_agent pair` first.")
 
     config.require_sumatra_path()
-    if config.default_printer is None:
-        installed = list_printers()
-        if installed:
-            config.default_printer = installed[0]
-            logger.info("Auto-selected default printer '%s'.", config.default_printer)
+    if not (config.default_printer or "").strip():
+        raise ConfigError(
+            "No printer selected. Run `python -m xeroxy_agent pair --printer ...` or choose a printer in Settings."
+        )
 
     client = AgentApiClient(
         config.server_url,

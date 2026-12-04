@@ -195,8 +195,8 @@ export function OwnerDevicesTab({
             </div>
           ) : (
             <Alert variant="info">
-              The Windows Print Agent download link is not available right now. Contact your
-              administrator if you need the installer file.
+              The Windows Print Agent download is not set up on this site yet. Please contact Xeroxy
+              support for the installer file.
             </Alert>
           )}
 

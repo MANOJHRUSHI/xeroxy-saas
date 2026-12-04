@@ -10,6 +10,7 @@ from xeroxy_agent.client import (
 from xeroxy_agent.config import ConfigError
 from xeroxy_agent.converter import ConversionError
 from xeroxy_agent.printer_runner import PrintExecutionError
+from xeroxy_agent.updater import UpdateBlockedByPrintJobError, UpdateVerificationError
 
 
 def format_user_error(exc: Exception) -> str:
@@ -55,6 +56,15 @@ def format_user_error(exc: Exception) -> str:
         if "printer" in lowered:
             return "Selected printer is missing or unavailable. Choose an installed printer in Settings."
         return msg or "Agent configuration is incomplete."
+
+    if isinstance(exc, UpdateVerificationError):
+        return (
+            "The downloaded update failed security verification and was discarded. "
+            "Please try again later or download the latest installer from your dashboard."
+        )
+
+    if isinstance(exc, UpdateBlockedByPrintJobError):
+        return "A print job is currently printing. Please wait until it finishes before updating."
 
     if isinstance(exc, (PrintExecutionError, ConversionError, DownloadLimitError, UnsafeUrlError)):
         return str(exc).strip() or "Unable to process this print job."

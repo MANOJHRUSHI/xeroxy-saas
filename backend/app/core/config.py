@@ -1,6 +1,7 @@
 from functools import lru_cache
 import json
 from pathlib import Path
+import re
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -65,6 +66,7 @@ class Settings(BaseSettings):
     shop_timezone: str = "Asia/Kolkata"
     agent_latest_version: str = "0.1.0"
     agent_download_url: str = ""
+    agent_download_sha256: str = ""
 
     # Email service settings (SMTP or HTTP API)
     email_from: str = "no-reply@xeroxy.local"
@@ -135,6 +137,16 @@ class Settings(BaseSettings):
         if not isinstance(value, str) or not value.strip():
             return ""
         return value.strip()
+
+    @field_validator("agent_download_sha256", mode="before")
+    @classmethod
+    def normalize_agent_download_sha256(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        cleaned = value.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", cleaned):
+            raise ValueError("AGENT_DOWNLOAD_SHA256 must be a 64-character hexadecimal SHA256 checksum.")
+        return cleaned
 
     @field_validator("cors_origins", mode="before")
     @classmethod
