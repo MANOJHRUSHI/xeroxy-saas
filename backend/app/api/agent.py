@@ -2,7 +2,7 @@ from typing import Optional
 import uuid
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_active_agent_device
@@ -28,6 +28,7 @@ from app.services.agent_service import (
     report_agent_job_result,
     resolve_agent_job_file,
 )
+from app.services.storage_service import build_streaming_file_response
 
 router = APIRouter(prefix="/agent", tags=["Agent Devices"])
 
@@ -83,17 +84,17 @@ def agent_download_job_file_endpoint(
     item_id: Optional[uuid.UUID] = Query(default=None),
     auth: tuple[Device, Shop] = Depends(get_active_agent_device),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> StreamingResponse:
     device, shop = auth
-    file_path, media_type, original_filename = resolve_agent_job_file(
+    stream, media_type, original_filename = resolve_agent_job_file(
         db,
         device=device,
         shop=shop,
         job_id=job_id,
         item_id=item_id,
     )
-    return FileResponse(
-        path=str(file_path),
+    return build_streaming_file_response(
+        stream,
         media_type=media_type,
         filename=original_filename,
     )
@@ -105,17 +106,17 @@ def agent_download_job_item_file_endpoint(
     item_id: uuid.UUID,
     auth: tuple[Device, Shop] = Depends(get_active_agent_device),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> StreamingResponse:
     device, shop = auth
-    file_path, media_type, original_filename = resolve_agent_job_file(
+    stream, media_type, original_filename = resolve_agent_job_file(
         db,
         device=device,
         shop=shop,
         job_id=job_id,
         item_id=item_id,
     )
-    return FileResponse(
-        path=str(file_path),
+    return build_streaming_file_response(
+        stream,
         media_type=media_type,
         filename=original_filename,
     )

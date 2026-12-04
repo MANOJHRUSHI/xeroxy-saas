@@ -42,10 +42,16 @@ class Settings(BaseSettings):
     admin_email: str | None = None
     bootstrap_admin_password: str | None = None
 
+    storage_backend: str = "local"
     storage_dir: str = "./storage"
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    supabase_bucket: str = "uploads"
     max_upload_mb: int = Field(default=20, ge=1)
     file_retention_hours: int = Field(default=24, ge=1)
-    file_retention_days: int = Field(default=7, ge=1)
+    file_retention_days: int = Field(default=1, ge=1)
+    cleanup_enabled: bool | None = None
+    cleanup_interval_minutes: int = Field(default=60, ge=1)
     pending_job_expiry_hours: int = Field(default=24, ge=1)
     max_pending_jobs_per_customer: int = Field(default=5, ge=1)
     max_pages_per_job: int = Field(default=500, ge=1)
@@ -87,6 +93,37 @@ class Settings(BaseSettings):
         if cleaned.startswith("postgres://"):
             return "postgresql://" + cleaned[len("postgres://") :]
         return cleaned
+
+    @field_validator("storage_backend", mode="before")
+    @classmethod
+    def normalize_storage_backend(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "local"
+        cleaned = value.strip().lower()
+        if cleaned not in {"local", "supabase"}:
+            raise ValueError("STORAGE_BACKEND must be 'local' or 'supabase'.")
+        return cleaned
+
+    @field_validator("supabase_url", mode="before")
+    @classmethod
+    def normalize_supabase_url(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        return value.strip().rstrip("/")
+
+    @field_validator("supabase_service_role_key", mode="before")
+    @classmethod
+    def normalize_supabase_key(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        return value.strip()
+
+    @field_validator("supabase_bucket", mode="before")
+    @classmethod
+    def normalize_supabase_bucket(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "uploads"
+        return value.strip()
 
     @field_validator("app_env", mode="before")
     @classmethod
@@ -170,6 +207,12 @@ class Settings(BaseSettings):
         return self.app_env == "production"
 
     @property
+    def is_cleanup_enabled(self) -> bool:
+        if self.cleanup_enabled is not None:
+            return self.cleanup_enabled
+        return self.is_production
+
+    @property
     def storage_root(self) -> Path:
         raw = Path(self.storage_dir)
         if raw.is_absolute():
@@ -200,6 +243,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Refusing to start with a PostgreSQL DATABASE_URL and default/empty "
                 "SECRET_KEY / JWT_SECRET_KEY."
+            )
+
+        if (
+            self.storage_backend == "supabase"
+            and (not self.supabase_url or not self.supabase_service_role_key or not self.supabase_bucket)
+        ):
+            raise ValueError(
+                "STORAGE_BACKEND=supabase requires SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_BUCKET."
             )
 
         if not self.is_production:

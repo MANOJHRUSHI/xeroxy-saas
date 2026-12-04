@@ -4,6 +4,8 @@ import hashlib
 import math
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from typing import Optional
 import uuid
 import xml.etree.ElementTree as ET
@@ -13,6 +15,7 @@ from fastapi import HTTPException, UploadFile, status
 from pypdf import PdfReader
 
 from app.core.config import get_settings
+from app.services.storage_service import get_storage_backend
 
 UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
 WORDS_PER_DOCX_PAGE = 500
@@ -57,7 +60,7 @@ TYPE_MEDIA_TYPE = {
 class SavedUploadInfo:
     original_filename: str
     stored_filename: str
-    storage_path: Path
+    storage_path: str
     file_size_bytes: int
     sha256_hash: str
     file_type: str
@@ -219,11 +222,12 @@ async def validate_and_store_upload(
             detail=f"File exceeds maximum allowed size of {settings.max_upload_mb} MB.",
         )
 
-    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
     canonical_ext = TYPE_CANONICAL_EXT[expected_type]
     stored_filename = f"{uuid.uuid4().hex}{canonical_ext}"
-    temp_path = settings.uploads_dir / f"{stored_filename}.part"
-    storage_path = settings.uploads_dir / stored_filename
+    object_key = f"uploads/{stored_filename}"
+    media_type = TYPE_MEDIA_TYPE.get(canonical_ext, "application/octet-stream")
+    temp_dir = Path(tempfile.mkdtemp(prefix="xeroxy_upload_"))
+    temp_path = temp_dir / f"{stored_filename}.part"
 
     size = 0
     hasher = hashlib.sha256()
@@ -264,17 +268,16 @@ async def validate_and_store_upload(
                 detail=f"Document exceeds maximum allowed pages per job ({settings.max_pages_per_job}).",
             )
 
-        temp_path.replace(storage_path)
-    except Exception:
-        temp_path.unlink(missing_ok=True)
-        storage_path.unlink(missing_ok=True)
-        raise
+        storage = get_storage_backend(settings)
+        storage_ref = storage.save(object_key, temp_path, content_type=media_type)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.file_retention_hours)
     return SavedUploadInfo(
         original_filename=sanitize_filename(upload.filename, fallback=f"document{canonical_ext}"),
         stored_filename=stored_filename,
-        storage_path=storage_path,
+        storage_path=storage_ref,
         file_size_bytes=size,
         sha256_hash=hasher.hexdigest(),
         file_type=expected_type,

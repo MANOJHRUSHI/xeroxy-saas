@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import secrets
@@ -32,6 +33,12 @@ from app.schemas.agent import (
     DeviceListItemResponse,
 )
 from app.services.audit_service import record_audit
+from app.services.storage_service import (
+    StorageBackend,
+    StorageError,
+    StorageObjectNotFoundError,
+    get_storage_backend,
+)
 from app.services.subscription_service import enforce_device_limit
 from app.services.upload_service import TYPE_MEDIA_TYPE
 
@@ -436,7 +443,8 @@ def resolve_agent_job_file(
     shop: Shop,
     job_id: uuid.UUID,
     item_id: Optional[uuid.UUID] = None,
-) -> tuple[Path, str, str]:
+    storage: Optional[StorageBackend] = None,
+) -> tuple[Iterator[bytes], str, str]:
     job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
@@ -462,13 +470,20 @@ def resolve_agent_job_file(
     if item.file_deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="Job file has been deleted.")
 
-    uploads_root = get_settings().uploads_dir.resolve()
-    file_path = Path(item.storage_path).resolve()
-    if not file_path.is_relative_to(uploads_root) or not file_path.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file not found.")
+    backend = storage or get_storage_backend()
+    try:
+        stream = backend.open_stream(item.storage_path)
+    except StorageObjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file not found.") from exc
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to stream job file from storage.",
+        ) from exc
 
-    media_type = TYPE_MEDIA_TYPE.get(file_path.suffix.lower(), "application/octet-stream")
-    return file_path, media_type, item.original_filename
+    suffix = Path(item.stored_filename or item.storage_path).suffix.lower()
+    media_type = TYPE_MEDIA_TYPE.get(suffix, "application/octet-stream")
+    return stream, media_type, item.original_filename
 
 
 def report_agent_job_result(

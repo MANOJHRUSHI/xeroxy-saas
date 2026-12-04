@@ -60,7 +60,15 @@ Copy `backend/.env.example` and configure real secrets in your host environment 
 | `ADMIN_EMAIL` | For `create_admin` | — | Initial `SUPER_ADMIN` email (real domain required, no `.local`/`.test`). |
 | `BOOTSTRAP_ADMIN_PASSWORD` | Yes | — | Initial `SUPER_ADMIN` password. Required in production startup. |
 | `SHOP_TIMEZONE` | No | `Asia/Kolkata` | IANA timezone used for monthly job quota windows. |
-| `STORAGE_DIR` | No | `./storage` | Directory for uploaded files and generated QR codes. |
+| `STORAGE_BACKEND` | Recommended (`supabase`) | `local` | `local` (local `STORAGE_DIR`) or `supabase` (private Supabase Storage bucket). |
+| `STORAGE_DIR` | When `local` | `./storage` | Local directory for uploaded files and QR codes when `STORAGE_BACKEND=local`. |
+| `SUPABASE_URL` | When `supabase` | — | Supabase project URL (e.g. `https://<project-ref>.supabase.co`). |
+| `SUPABASE_SERVICE_ROLE_KEY` | When `supabase` | — | Supabase `service_role` key (server-side only; never expose to frontend/logs). |
+| `SUPABASE_BUCKET` | When `supabase` | `uploads` | Private Supabase Storage bucket name for customer uploads and QR codes. |
+| `FILE_RETENTION_HOURS` | No | `24` | Hours before uploaded job files expire (`expires_at`). |
+| `FILE_RETENTION_DAYS` | No | `1` | Days after terminal status before automatic cleanup deletes files. |
+| `CLEANUP_ENABLED` | No | `true` in prod, `false` in dev | Enable in-app background `asyncio` cleanup loop. |
+| `CLEANUP_INTERVAL_MINUTES` | No | `60` | Minutes between automatic background cleanup runs. |
 | `RATE_LIMIT_ENABLED` | No | `true` | Enable SlowAPI request rate limiting. |
 | `TRUSTED_PROXY_COUNT` | No | `0` | Number of trusted reverse proxies in front of the API (for `X-Forwarded-For`). |
 | `EMAIL_FROM` | No | `no-reply@xeroxy.local` | Sender address for transactional emails. |
@@ -69,6 +77,20 @@ Copy `backend/.env.example` and configure real secrets in your host environment 
 | `AGENT_LATEST_VERSION` | No | `0.1.0` | Latest Windows Print Agent version returned by `GET /agent/version`. |
 | `AGENT_DOWNLOAD_URL` | No | — | Public installer download URL returned by `GET /agent/version` for auto-updates. |
 | `AGENT_DOWNLOAD_SHA256` | No | — | Expected 64-char SHA256 hex checksum of the installer for auto-update verification. |
+
+#### Persistent Uploads with Supabase Storage (Private Bucket)
+
+Customer documents must stay private and never use public URLs (downloads always stream through the authenticated FastAPI backend).
+
+1. Open your Supabase project dashboard -> **Storage** -> **New bucket**.
+2. Set the bucket name to **`uploads`** and keep **Public bucket** **OFF** (private).
+3. Copy your **Project URL** and **`service_role` secret** from Supabase **Project Settings -> API**.
+4. In **Render -> Environment**, set:
+   - `STORAGE_BACKEND=supabase`
+   - `SUPABASE_URL=https://<your-project-ref>.supabase.co`
+   - `SUPABASE_SERVICE_ROLE_KEY=<your-service-role-key>`
+   - `SUPABASE_BUCKET=uploads`
+   - Optional retention/cleanup overrides: `FILE_RETENTION_HOURS=24`, `FILE_RETENTION_DAYS=1`, `CLEANUP_ENABLED=true`, `CLEANUP_INTERVAL_MINUTES=60`.
 
 ### Frontend (Vercel)
 

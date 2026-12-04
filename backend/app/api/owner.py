@@ -2,7 +2,7 @@ from typing import Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -45,6 +45,7 @@ from app.services.job_service import (
 )
 from app.services.payment_service import list_shop_payments, mark_cash_refund_returned, mark_job_cash_paid
 from app.services.qr_service import build_shop_customer_url
+from app.services.storage_service import build_streaming_file_response
 from app.services.subscription_service import (
     cancel_scheduled_downgrade,
     cancel_subscription,
@@ -416,14 +417,14 @@ def download_owner_job_file(
     job_id: uuid.UUID,
     shop: Shop = Depends(get_active_shop),
     db: Session = Depends(get_db),
-) -> FileResponse:
-    file_path, media_type, original_filename = resolve_shop_job_file(
+) -> StreamingResponse:
+    stream, media_type, original_filename = resolve_shop_job_file(
         db,
         shop=shop,
         job_id=job_id,
     )
-    return FileResponse(
-        path=str(file_path),
+    return build_streaming_file_response(
+        stream,
         media_type=media_type,
         filename=original_filename,
     )

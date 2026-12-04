@@ -23,6 +23,7 @@ from app.services.job_service import (
     get_customer_job,
     list_customer_jobs,
 )
+from app.services.storage_service import get_storage_backend
 from app.services.payment_service import (
     confirm_demo_payment,
     create_or_reuse_job_payment,
@@ -96,7 +97,10 @@ async def create_customer_job_endpoint(
             ip_address=get_client_ip(request),
         )
     except Exception:
-        upload_info.storage_path.unlink(missing_ok=True)
+        try:
+            get_storage_backend().delete(upload_info.storage_path)
+        except Exception:
+            pass
         raise
 
 

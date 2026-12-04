@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -24,6 +25,12 @@ from app.models.user import User
 from app.schemas.jobs import PrintJobItemResponse, PrintJobResponse
 from app.services.audit_service import record_audit
 from app.services.payment_service import ensure_job_has_known_price_or_pages, refund_paid_job_on_reject
+from app.services.storage_service import (
+    StorageBackend,
+    StorageError,
+    StorageObjectNotFoundError,
+    get_storage_backend,
+)
 from app.services.subscription_service import enforce_monthly_job_limit, evaluate_subscription_state
 from app.services.upload_service import (
     TYPE_MEDIA_TYPE,
@@ -208,16 +215,19 @@ def calculate_job_price(
     return final_amount, selected_count
 
 
-def _delete_job_files(db: Session, job: PrintJob) -> None:
-    uploads_root = get_settings().uploads_dir.resolve()
+def _delete_job_files(
+    db: Session,
+    job: PrintJob,
+    *,
+    storage: Optional[StorageBackend] = None,
+) -> None:
+    backend = storage or get_storage_backend()
     now = datetime.now(timezone.utc)
     items = db.scalars(
         select(PrintJobItem).where(PrintJobItem.print_job_id == job.id)
     ).all()
     for item in items:
-        file_path = Path(item.storage_path).resolve()
-        if file_path.is_relative_to(uploads_root):
-            file_path.unlink(missing_ok=True)
+        backend.delete(item.storage_path)
         if item.file_deleted_at is None:
             item.file_deleted_at = now
     job.file_deleted = True
@@ -543,7 +553,8 @@ def resolve_shop_job_file(
     *,
     shop: Shop,
     job_id: uuid.UUID,
-) -> tuple[Path, str, str]:
+    storage: Optional[StorageBackend] = None,
+) -> tuple[Iterator[bytes], str, str]:
     job = db.scalar(select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id))
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
@@ -560,13 +571,20 @@ def resolve_shop_job_file(
     if item.file_deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="Job file has been deleted.")
 
-    uploads_root = get_settings().uploads_dir.resolve()
-    file_path = Path(item.storage_path).resolve()
-    if not file_path.is_relative_to(uploads_root) or not file_path.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file not found.")
+    backend = storage or get_storage_backend()
+    try:
+        stream = backend.open_stream(item.storage_path)
+    except StorageObjectNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job file not found.") from exc
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to stream job file from storage.",
+        ) from exc
 
-    media_type = TYPE_MEDIA_TYPE.get(file_path.suffix.lower(), "application/octet-stream")
-    return file_path, media_type, item.original_filename
+    suffix = Path(item.stored_filename or item.storage_path).suffix.lower()
+    media_type = TYPE_MEDIA_TYPE.get(suffix, "application/octet-stream")
+    return stream, media_type, item.original_filename
 
 
 def quote_shop_job(
