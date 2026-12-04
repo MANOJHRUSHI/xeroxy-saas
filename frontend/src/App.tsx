@@ -32,6 +32,9 @@ const VerifyEmailPage = lazy(() =>
 const PublicShopPage = lazy(() =>
   import('./pages/PublicShopPage').then((m) => ({ default: m.PublicShopPage })),
 )
+const PublicUploadPage = lazy(() =>
+  import('./pages/PublicUploadPage').then((m) => ({ default: m.PublicUploadPage })),
+)
 const NewPrintJobPage = lazy(() =>
   import('./pages/NewPrintJobPage').then((m) => ({ default: m.NewPrintJobPage })),
 )
@@ -68,6 +71,7 @@ function resolvePageTitle(pathname: string): string {
   if (pathname === '/forgot-password') return 'Forgot password — Xeroxy'
   if (pathname === '/reset-password') return 'Reset password — Xeroxy'
   if (pathname === '/verify-email') return 'Verify email — Xeroxy'
+  if (pathname.startsWith('/s/')) return 'Quick Print Upload — Xeroxy'
   if (pathname.startsWith('/shop/') && pathname.endsWith('/print')) return 'New print job — Xeroxy'
   if (pathname.startsWith('/shop/')) return 'Print shop — Xeroxy'
   if (pathname === '/customer' || pathname === '/customer/jobs') return 'My jobs — Xeroxy'
@@ -106,6 +110,7 @@ export function AppRoutes() {
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/verify-email" element={<VerifyEmailPage />} />
+          <Route path="/s/:slug" element={<PublicUploadPage />} />
           <Route path="/shop/:shopCode" element={<PublicShopPage />} />
 
           <Route

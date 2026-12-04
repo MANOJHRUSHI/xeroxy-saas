@@ -1,9 +1,22 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Optional
 import uuid
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, Numeric, String, Text, Uuid, false
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    false,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -40,14 +53,28 @@ class Order(Base, TimestampMixin):
 
 class PrintJob(Base, TimestampMixin):
     __tablename__ = "print_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "shop_id",
+            "job_number_date",
+            "job_number",
+            name="uq_print_jobs_shop_date_number",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     job_code: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    job_number: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
+    job_number_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     shop_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("shops.id", ondelete="CASCADE"), index=True, nullable=False
     )
     customer_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    customer_phone: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    status_token_hash: Mapped[Optional[str]] = mapped_column(
+        String(64), unique=True, index=True, nullable=True
     )
     claimed_by_device_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"), index=True, nullable=True

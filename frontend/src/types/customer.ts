@@ -74,9 +74,11 @@ export interface PrintJobItemResponse {
 export interface PrintJobResponse {
   id: string
   job_code: string
+  job_number?: number | null
   shop_id: string
   shop_code: string
   customer_id: string | null
+  customer_phone?: string | null
   status: JobStatus
   total_amount: string | number
   currency: string
@@ -127,4 +129,61 @@ export interface PaymentVerifyRequest {
   payment_id?: string | null
   provider_payment_id?: string | null
   signature?: string | null
+}
+
+export interface PublicUploadShopResponse {
+  slug: string
+  name: string
+  is_active: boolean
+  supports_a3: boolean
+  supports_color: boolean
+  supports_duplex: boolean
+  allow_cash: boolean
+  max_upload_mb: number
+  allowed_file_types: string[]
+  pricing: PublicPricingResponse
+}
+
+export interface PublicJobCreateResponse {
+  job_number: number
+  job_code: string
+  shop_slug: string
+  shop_name: string
+  status: JobStatus
+  status_token: string
+  total_amount: string | number
+  currency: string
+  page_count_estimated: boolean
+  original_filename: string
+  copies: number
+  color_mode: ColorMode
+  duplex_mode: DuplexMode
+  paper_size: PaperSize
+  page_range: string
+  total_pages: number | null
+  selected_pages: number | null
+  created_at: string
+}
+
+export interface PublicJobStatusResponse {
+  job_number: number
+  job_code: string
+  shop_slug: string
+  shop_name: string
+  status: JobStatus
+  total_amount: string | number
+  currency: string
+  page_count_estimated: boolean
+  file_deleted: boolean
+  failure_reason: string | null
+  original_filename: string
+  copies: number
+  color_mode: ColorMode
+  duplex_mode: DuplexMode
+  paper_size: PaperSize
+  page_range: string
+  total_pages: number | null
+  selected_pages: number | null
+  created_at: string
+  updated_at: string
 }

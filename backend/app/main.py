@@ -3,8 +3,9 @@ from contextlib import asynccontextmanager
 import logging
 from typing import Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy.orm import Session, sessionmaker
@@ -15,6 +16,7 @@ from app.api.auth import router as auth_router
 from app.api.customer import router as customer_router
 from app.api.owner import router as owner_router
 from app.api.plans import router as plans_router
+from app.api.public import router as public_router
 from app.api.shops import router as shops_router
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import limiter
@@ -120,9 +122,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    @application.middleware("http")
+    async def public_routes_cors_middleware(request: Request, call_next):
+        if not request.url.path.startswith("/public/"):
+            return await call_next(request)
+        if request.method == "OPTIONS":
+            return Response(
+                status_code=204,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, X-Status-Token",
+                    "Access-Control-Max-Age": "600",
+                },
+            )
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        if "access-control-allow-credentials" in response.headers:
+            del response.headers["access-control-allow-credentials"]
+        return response
+
     application.include_router(auth_router)
     application.include_router(plans_router)
     application.include_router(shops_router)
+    application.include_router(public_router)
     application.include_router(customer_router)
     application.include_router(owner_router)
     application.include_router(admin_router)

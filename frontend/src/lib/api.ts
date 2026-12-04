@@ -23,7 +23,10 @@ import type {
   PayJobResponse,
   PaymentVerifyRequest,
   PrintJobResponse,
+  PublicJobCreateResponse,
+  PublicJobStatusResponse,
   PublicShopResponse,
+  PublicUploadShopResponse,
 } from '../types/customer'
 import type {
   DeviceCreateResponse,
@@ -272,11 +275,12 @@ function sendXhrUpload(
   normalizedPath: string,
   formData: FormData,
   onProgress?: (percent: number | null) => void,
+  auth = true,
 ): Promise<{ status: number; body: unknown }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', `${API_BASE_URL}${normalizedPath}`)
-    if (inMemoryAccessToken) {
+    if (auth && inMemoryAccessToken) {
       xhr.setRequestHeader('Authorization', `Bearer ${inMemoryAccessToken}`)
     }
     if (xhr.upload) {
@@ -313,14 +317,15 @@ async function uploadWithProgress<T>(
   formData: FormData,
   onProgress?: (percent: number | null) => void,
   _retried = false,
+  auth = true,
 ): Promise<T> {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`
-  const { status, body } = await sendXhrUpload(normalizedPath, formData, onProgress)
+  const { status, body } = await sendXhrUpload(normalizedPath, formData, onProgress, auth)
 
-  if (status === 401 && !_retried) {
+  if (status === 401 && auth && !_retried) {
     const refreshed = await refreshSession()
     if (refreshed) {
-      return uploadWithProgress<T>(normalizedPath, formData, onProgress, true)
+      return uploadWithProgress<T>(normalizedPath, formData, onProgress, true, auth)
     }
     clearTokens()
     unauthorizedHandler?.()
@@ -449,6 +454,46 @@ export const shopApi = {
       method: 'GET',
       auth: false,
     })
+  },
+}
+
+export const publicUploadApi = {
+  getShop(slug: string): Promise<PublicUploadShopResponse> {
+    return apiFetch<PublicUploadShopResponse>(
+      `/public/shops/${encodeURIComponent(slug.trim().toUpperCase())}`,
+      {
+        method: 'GET',
+        auth: false,
+      },
+    )
+  },
+
+  createJob(
+    slug: string,
+    formData: FormData,
+    onProgress?: (percent: number | null) => void,
+  ): Promise<PublicJobCreateResponse> {
+    return uploadWithProgress<PublicJobCreateResponse>(
+      `/public/shops/${encodeURIComponent(slug.trim().toUpperCase())}/jobs`,
+      formData,
+      onProgress,
+      false,
+      false,
+    )
+  },
+
+  getJobStatus(
+    slug: string,
+    jobNumber: number,
+    statusToken: string,
+  ): Promise<PublicJobStatusResponse> {
+    return apiFetch<PublicJobStatusResponse>(
+      `/public/shops/${encodeURIComponent(slug.trim().toUpperCase())}/jobs/${jobNumber}/status?token=${encodeURIComponent(statusToken)}`,
+      {
+        method: 'GET',
+        auth: false,
+      },
+    )
   },
 }
 

@@ -326,7 +326,10 @@ export function OwnerJobsTab({ isOwner, shop, onForbiddenBlocked }: OwnerJobsTab
                   ].join(' ')}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-ink">{job.job_code}</span>
+                    <span className="text-sm font-bold text-ink">
+                      {job.job_number != null ? `#${job.job_number} • ` : ''}
+                      {job.job_code}
+                    </span>
                     <JobStatusChip status={job.status} />
                   </div>
                   {firstItem ? (
@@ -334,13 +337,13 @@ export function OwnerJobsTab({ isOwner, shop, onForbiddenBlocked }: OwnerJobsTab
                       {firstItem.original_filename}
                     </p>
                   ) : null}
-                  <div className="flex items-center justify-between text-xs text-ink-muted">
+                  <div className="flex items-center justify-between gap-2 text-xs text-ink-muted">
                     <span>
                       {Number(job.total_amount) > 0
                         ? formatCurrency(job.total_amount, job.currency)
                         : 'Quote needed'}
                     </span>
-                    <span>{job.status === 'PENDING' ? 'Unpaid' : 'Paid / processed'}</span>
+                    <span>{new Date(job.created_at).toLocaleString()}</span>
                   </div>
                 </button>
               )
@@ -474,7 +477,13 @@ function JobDetailSection({
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wide text-primary">Job detail</p>
-            <h3 className="text-lg font-bold text-ink">{job.job_code}</h3>
+            <h3 className="text-lg font-bold text-ink">
+              {job.job_number != null ? `#${job.job_number} • ` : ''}
+              {job.job_code}
+            </h3>
+            <p className="text-xs text-ink-muted">
+              Uploaded: {new Date(job.created_at).toLocaleString()}
+            </p>
           </div>
           <JobStatusChip status={job.status} />
         </div>
@@ -536,6 +545,13 @@ function JobDetailSection({
             </div>
           ))}
         </div>
+
+        {job.customer_phone ? (
+          <div className="rounded-control border border-surface-border bg-background p-3 text-xs">
+            <p className="font-semibold text-ink">Customer phone</p>
+            <p className="mt-0.5 text-ink-muted">{job.customer_phone}</p>
+          </div>
+        ) : null}
 
         {job.notes ? (
           <div className="rounded-control border border-surface-border bg-background p-3 text-xs">
@@ -599,10 +615,10 @@ function JobDetailSection({
                 {isOwner ? (
                   <Button
                     variant="secondary"
-                    disabled={isBusy || !shop?.allow_cash || hasUnknownPages}
+                    disabled={isBusy || (!shop?.allow_cash && job.customer_id !== null) || hasUnknownPages}
                     onClick={onMarkCashPaid}
                     title={
-                      !shop?.allow_cash
+                      !shop?.allow_cash && job.customer_id !== null
                         ? 'Enable cash payments in Shop or Pricing settings first'
                         : hasUnknownPages
                           ? 'Set pages or price first'

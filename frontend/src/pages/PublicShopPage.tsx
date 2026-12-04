@@ -205,6 +205,13 @@ export function PublicShopPage() {
               Print here
             </Button>
 
+            <Link
+              to={`/s/${resolvedShop.shop_code}`}
+              className="inline-flex min-h-[44px] w-full items-center justify-center rounded-control border border-surface-border bg-card px-4 py-2.5 text-sm font-semibold text-ink hover:bg-surface-muted"
+            >
+              Quick upload without login
+            </Link>
+
             {!isAuthenticated ? (
               <p className="text-center text-xs text-ink-muted">
                 No account yet?{' '}

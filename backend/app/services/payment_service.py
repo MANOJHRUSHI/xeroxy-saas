@@ -495,17 +495,17 @@ def mark_job_cash_paid(
     job_id: uuid.UUID,
     ip_address: Optional[str] = None,
 ) -> PrintJob:
-    if not shop.allow_cash:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cash payments are disabled for this shop.",
-        )
-
     job = db.scalar(
         select(PrintJob).where(PrintJob.id == job_id, PrintJob.shop_id == shop.id).with_for_update()
     )
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Print job not found.")
+
+    if not shop.allow_cash and job.customer_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cash payments are disabled for this shop.",
+        )
 
     if job.status != JobStatus.PENDING:
         raise HTTPException(

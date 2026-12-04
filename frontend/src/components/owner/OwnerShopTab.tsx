@@ -66,13 +66,25 @@ export function OwnerShopTab({ isOwner, shop, onForbiddenBlocked }: OwnerShopTab
     }
   }, [qrError, onForbiddenBlocked])
 
+  const rawOrigin = (() => {
+    const raw = qr?.target_url || shop?.qr_target_url
+    if (raw) {
+      try {
+        return new URL(raw).origin
+      } catch {
+        // Fallback to production frontend origin below
+      }
+    }
+    return 'https://xeroxy-saas.vercel.app'
+  })()
+  const publicUrl = shop?.shop_code ? `${rawOrigin}/s/${shop.shop_code}` : ''
+
   useEffect(() => {
     let active = true
-    const target = qr?.target_url || shop?.qr_target_url
-    if (!target) {
+    if (!publicUrl) {
       return
     }
-    QRCode.toDataURL(target, {
+    QRCode.toDataURL(publicUrl, {
       width: 220,
       margin: 2,
       color: { dark: '#0F172A', light: '#FFFFFF' },
@@ -86,7 +98,7 @@ export function OwnerShopTab({ isOwner, shop, onForbiddenBlocked }: OwnerShopTab
     return () => {
       active = false
     }
-  }, [qr?.target_url, shop?.qr_target_url])
+  }, [publicUrl])
 
   const { data: staffList } = useQuery({
     queryKey: ['owner', 'staff'],
@@ -191,8 +203,6 @@ export function OwnerShopTab({ isOwner, shop, onForbiddenBlocked }: OwnerShopTab
     }
   }
 
-  const publicUrl = qr?.target_url || shop?.qr_target_url || ''
-
   return (
     <div className="space-y-4">
       <Card
@@ -280,7 +290,7 @@ export function OwnerShopTab({ isOwner, shop, onForbiddenBlocked }: OwnerShopTab
 
       <Card
         title="Customer QR Poster & Public Link"
-        subtitle="Customers scan this QR code or open the link to submit print jobs."
+        subtitle="Customers scan this QR code or open the link to upload files without logging in."
       >
         <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
           {qrDataUrl ? (

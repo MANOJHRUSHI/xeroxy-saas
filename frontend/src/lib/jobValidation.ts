@@ -9,6 +9,12 @@ export const MAX_COPIES = 100
 export const MAX_NOTES_LENGTH = 500
 
 export type SupportedUploadType = 'pdf' | 'doc' | 'docx' | 'jpg' | 'png'
+export const PUBLIC_ALLOWED_UPLOAD_TYPES: readonly SupportedUploadType[] = [
+  'pdf',
+  'docx',
+  'jpg',
+  'png',
+]
 
 const EXT_TO_TYPE: Record<string, SupportedUploadType> = {
   '.pdf': 'pdf',
@@ -35,19 +41,40 @@ export function detectUploadFileType(file: File | null): SupportedUploadType | n
   return EXT_TO_TYPE[ext] ?? null
 }
 
-export function validateUploadFile(file: File | null): string | null {
+export function validateUploadFile(
+  file: File | null,
+  options?: { allowedTypes?: readonly SupportedUploadType[]; maxUploadMb?: number },
+): string | null {
   if (!file) {
     return 'Please choose a file to upload.'
   }
+  const allowed = options?.allowedTypes ?? (['pdf', 'doc', 'docx', 'jpg', 'png'] as const)
+  const maxMb =
+    options?.maxUploadMb && options.maxUploadMb > 0 ? options.maxUploadMb : MAX_UPLOAD_MB
+  const maxBytes = maxMb * 1024 * 1024
+
   const fileType = detectUploadFileType(file)
-  if (!fileType) {
-    return 'Unsupported file type. Only PDF, DOC, DOCX, JPG, and PNG files are allowed.'
+  if (!fileType || !allowed.includes(fileType)) {
+    const label = allowed.map((t) => t.toUpperCase()).join(', ')
+    return `Unsupported file type. Only ${label} files are allowed.`
   }
   if (file.size <= 0) {
     return 'Uploaded file is empty.'
   }
-  if (file.size > MAX_UPLOAD_BYTES) {
-    return `File exceeds the maximum allowed size of ${MAX_UPLOAD_MB} MB.`
+  if (file.size > maxBytes) {
+    return `File exceeds the maximum allowed size of ${maxMb} MB.`
+  }
+  return null
+}
+
+export function validateOptionalPhone(phone: string): string | null {
+  const trimmed = phone.trim()
+  if (!trimmed) {
+    return null
+  }
+  const compact = trimmed.replace(/[\s\-()]+/g, '')
+  if (!/^\+?[0-9]{7,15}$/.test(compact)) {
+    return 'Enter a valid phone number (7 to 15 digits) or leave it blank.'
   }
   return null
 }

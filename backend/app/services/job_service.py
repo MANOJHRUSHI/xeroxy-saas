@@ -1,15 +1,20 @@
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+import re
+import secrets
 from typing import Optional
 import uuid
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.security import hash_token
 from app.models.enums import (
     ActorType,
     ColorMode,
@@ -22,7 +27,12 @@ from app.models.enums import (
 from app.models.job import PrintJob, PrintJobItem, PrintJobLog
 from app.models.shop import Shop, ShopPricing, Subscription
 from app.models.user import User
-from app.schemas.jobs import PrintJobItemResponse, PrintJobResponse
+from app.schemas.jobs import (
+    PrintJobItemResponse,
+    PrintJobResponse,
+    PublicJobCreateResponse,
+    PublicJobStatusResponse,
+)
 from app.services.audit_service import record_audit
 from app.services.payment_service import ensure_job_has_known_price_or_pages, refund_paid_job_on_reject
 from app.services.storage_service import (
@@ -247,9 +257,11 @@ def _build_job_response(db: Session, job: PrintJob, shop_code: Optional[str] = N
     return PrintJobResponse(
         id=job.id,
         job_code=job.job_code,
+        job_number=job.job_number,
         shop_id=job.shop_id,
         shop_code=resolved_shop_code,
         customer_id=job.customer_id,
+        customer_phone=job.customer_phone,
         status=job.status,
         total_amount=job.total_amount,
         currency=job.currency,
@@ -287,10 +299,39 @@ def _generate_job_code() -> str:
     return f"JOB-{uuid.uuid4().hex[:8].upper()}"
 
 
-def create_customer_print_job(
+def normalize_optional_phone(phone: Optional[str]) -> Optional[str]:
+    """Validate and normalize an optional customer phone number (7-15 digits, optional leading +)."""
+    if phone is None:
+        return None
+    stripped = phone.strip()
+    if not stripped:
+        return None
+    compact = re.sub(r"[\s\-()]+", "", stripped)
+    if not re.fullmatch(r"\+?[0-9]{7,15}", compact):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a valid phone number (7 to 15 digits) or leave it blank.",
+        )
+    return compact[:20]
+
+
+def _next_shop_daily_job_number(db: Session, *, shop_id: uuid.UUID, today_date: date) -> int:
+    db.scalar(select(Shop.id).where(Shop.id == shop_id).with_for_update())
+    current_max = (
+        db.scalar(
+            select(func.max(PrintJob.job_number)).where(
+                PrintJob.shop_id == shop_id,
+                PrintJob.job_number_date == today_date,
+            )
+        )
+        or 0
+    )
+    return int(current_max) + 1
+
+
+def _create_print_job_record(
     db: Session,
     *,
-    customer: User,
     shop: Shop,
     pricing: ShopPricing,
     upload_info: SavedUploadInfo,
@@ -300,8 +341,13 @@ def create_customer_print_job(
     paper_size: PaperSize,
     page_range: Optional[str],
     notes: Optional[str],
+    customer: Optional[User] = None,
+    customer_phone: Optional[str] = None,
+    status_token_hash: Optional[str] = None,
+    audit_action: str = "CUSTOMER_JOB_CREATE",
+    actor_log_id: Optional[str] = None,
     ip_address: Optional[str] = None,
-) -> PrintJobResponse:
+) -> tuple[PrintJob, PrintJobItem]:
     enforce_monthly_job_limit(db, shop.id)
     normalized_range = (page_range or "ALL").strip() or "ALL"
 
@@ -319,21 +365,41 @@ def create_customer_print_job(
     )
 
     cleaned_notes = notes.strip() if notes and notes.strip() else None
-    job = PrintJob(
-        job_code=_generate_job_code(),
-        shop_id=shop.id,
-        customer_id=customer.id,
-        status=JobStatus.PENDING,
-        total_amount=total_amount,
-        currency=pricing.currency,
-        notes=cleaned_notes,
-        page_count_estimated=upload_info.page_count_estimated,
-        file_deleted=False,
-    )
-    try:
-        db.add(job)
-        db.flush()
+    cleaned_phone = normalize_optional_phone(customer_phone)
+    today_date = datetime.now(ZoneInfo(get_settings().shop_timezone)).date()
 
+    job: Optional[PrintJob] = None
+    item: Optional[PrintJobItem] = None
+
+    try:
+        for attempt in range(5):
+            job_num = _next_shop_daily_job_number(db, shop_id=shop.id, today_date=today_date) + attempt
+            candidate_job = PrintJob(
+                job_code=_generate_job_code(),
+                job_number=job_num,
+                job_number_date=today_date,
+                shop_id=shop.id,
+                customer_id=customer.id if customer else None,
+                customer_phone=cleaned_phone,
+                status_token_hash=status_token_hash,
+                status=JobStatus.PENDING,
+                total_amount=total_amount,
+                currency=pricing.currency,
+                notes=cleaned_notes,
+                page_count_estimated=upload_info.page_count_estimated,
+                file_deleted=False,
+            )
+            try:
+                with db.begin_nested():
+                    db.add(candidate_job)
+                    db.flush()
+                job = candidate_job
+                break
+            except IntegrityError:
+                if attempt == 4:
+                    raise
+
+        assert job is not None
         item = PrintJobItem(
             print_job_id=job.id,
             shop_id=shop.id,
@@ -363,7 +429,7 @@ def create_customer_print_job(
             PrintJobLog(
                 print_job_id=job.id,
                 actor_type=ActorType.CUSTOMER,
-                actor_id=str(customer.id),
+                actor_id=actor_log_id or (str(customer.id) if customer else "public_qr"),
                 previous_status=None,
                 new_status=JobStatus.PENDING.value,
                 message=log_msg,
@@ -371,13 +437,17 @@ def create_customer_print_job(
         )
         record_audit(
             db,
-            action="CUSTOMER_JOB_CREATE",
+            action=audit_action,
             resource_type="print_job",
             resource_id=str(job.id),
-            user_id=customer.id,
+            user_id=customer.id if customer else None,
             shop_id=shop.id,
             ip_address=ip_address,
-            metadata={"job_code": job.job_code, "amount": str(total_amount)},
+            metadata={
+                "job_code": job.job_code,
+                "job_number": job.job_number,
+                "amount": str(total_amount),
+            },
         )
         db.commit()
     except Exception:
@@ -385,7 +455,186 @@ def create_customer_print_job(
         raise
 
     db.refresh(job)
+    db.refresh(item)
+    return job, item
+
+
+def create_customer_print_job(
+    db: Session,
+    *,
+    customer: User,
+    shop: Shop,
+    pricing: ShopPricing,
+    upload_info: SavedUploadInfo,
+    copies: int,
+    color_mode: ColorMode,
+    duplex_mode: DuplexMode,
+    paper_size: PaperSize,
+    page_range: Optional[str],
+    notes: Optional[str],
+    ip_address: Optional[str] = None,
+) -> PrintJobResponse:
+    job, _ = _create_print_job_record(
+        db,
+        shop=shop,
+        pricing=pricing,
+        upload_info=upload_info,
+        copies=copies,
+        color_mode=color_mode,
+        duplex_mode=duplex_mode,
+        paper_size=paper_size,
+        page_range=page_range,
+        notes=notes,
+        customer=customer,
+        audit_action="CUSTOMER_JOB_CREATE",
+        ip_address=ip_address,
+    )
     return _build_job_response(db, job, shop_code=shop.shop_code)
+
+
+def check_public_shop_can_accept_job(
+    db: Session,
+    *,
+    shop_slug: str,
+    color_mode: ColorMode,
+    duplex_mode: DuplexMode,
+    paper_size: PaperSize,
+    copies: int,
+) -> tuple[Shop, ShopPricing]:
+    """Validate public shop active/trial status, monthly limit, and options before reading upload."""
+    shop, pricing = resolve_public_shop(db, shop_slug)
+    enforce_monthly_job_limit(db, shop.id)
+    validate_shop_capabilities_and_copies(
+        shop=shop,
+        color_mode=color_mode,
+        duplex_mode=duplex_mode,
+        paper_size=paper_size,
+        copies=copies,
+    )
+    return shop, pricing
+
+
+def create_public_print_job(
+    db: Session,
+    *,
+    shop: Shop,
+    pricing: ShopPricing,
+    upload_info: SavedUploadInfo,
+    copies: int,
+    color_mode: ColorMode,
+    duplex_mode: DuplexMode,
+    paper_size: PaperSize,
+    page_range: Optional[str],
+    notes: Optional[str],
+    customer_phone: Optional[str],
+    ip_address: Optional[str] = None,
+) -> PublicJobCreateResponse:
+    raw_status_token = secrets.token_urlsafe(32)
+    token_hash = hash_token(raw_status_token)
+
+    job, item = _create_print_job_record(
+        db,
+        shop=shop,
+        pricing=pricing,
+        upload_info=upload_info,
+        copies=copies,
+        color_mode=color_mode,
+        duplex_mode=duplex_mode,
+        paper_size=paper_size,
+        page_range=page_range,
+        notes=notes,
+        customer=None,
+        customer_phone=customer_phone,
+        status_token_hash=token_hash,
+        audit_action="PUBLIC_JOB_CREATE",
+        actor_log_id="public_qr",
+        ip_address=ip_address,
+    )
+    assert job.job_number is not None
+    return PublicJobCreateResponse(
+        job_number=job.job_number,
+        job_code=job.job_code,
+        shop_slug=shop.shop_code,
+        shop_name=shop.name,
+        status=job.status,
+        status_token=raw_status_token,
+        total_amount=job.total_amount,
+        currency=job.currency,
+        page_count_estimated=job.page_count_estimated,
+        original_filename=item.original_filename,
+        copies=item.copies,
+        color_mode=item.color_mode,
+        duplex_mode=item.duplex_mode,
+        paper_size=item.paper_size,
+        page_range=item.page_range_spec,
+        total_pages=item.total_pdf_pages,
+        selected_pages=item.selected_page_count,
+        created_at=job.created_at,
+    )
+
+
+def get_public_job_status(
+    db: Session,
+    *,
+    shop_slug: str,
+    job_number: int,
+    status_token: str,
+) -> PublicJobStatusResponse:
+    cleaned_slug = shop_slug.strip().upper()
+    cleaned_token = (status_token or "").strip()
+    if not cleaned_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Status token is required.",
+        )
+
+    shop = db.scalar(select(Shop).where(Shop.shop_code == cleaned_slug))
+    if not shop:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+
+    token_hash = hash_token(cleaned_token)
+    job = db.scalar(
+        select(PrintJob)
+        .where(
+            PrintJob.shop_id == shop.id,
+            PrintJob.job_number == job_number,
+            PrintJob.status_token_hash == token_hash,
+        )
+        .order_by(PrintJob.created_at.desc())
+    )
+    if not job or job.job_number is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+
+    item = db.scalar(
+        select(PrintJobItem)
+        .where(PrintJobItem.print_job_id == job.id)
+        .order_by(PrintJobItem.created_at.asc())
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+
+    return PublicJobStatusResponse(
+        job_number=job.job_number,
+        job_code=job.job_code,
+        shop_slug=shop.shop_code,
+        shop_name=shop.name,
+        status=job.status,
+        total_amount=job.total_amount,
+        currency=job.currency,
+        page_count_estimated=job.page_count_estimated,
+        file_deleted=job.file_deleted,
+        failure_reason=job.failure_reason,
+        original_filename=item.original_filename,
+        copies=item.copies,
+        color_mode=item.color_mode,
+        duplex_mode=item.duplex_mode,
+        paper_size=item.paper_size,
+        page_range=item.page_range_spec,
+        total_pages=item.total_pdf_pages,
+        selected_pages=item.selected_page_count,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
 
 
 def list_customer_jobs(db: Session, *, customer: User) -> list[PrintJobResponse]:

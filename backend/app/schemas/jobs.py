@@ -50,9 +50,11 @@ class PrintJobItemResponse(BaseModel):
 class PrintJobResponse(BaseModel):
     id: uuid.UUID
     job_code: str
+    job_number: Optional[int] = None
     shop_id: uuid.UUID
     shop_code: str
     customer_id: Optional[uuid.UUID]
+    customer_phone: Optional[str] = None
     status: JobStatus
     total_amount: Decimal
     currency: str
@@ -72,3 +74,60 @@ class PrintJobResponse(BaseModel):
 class JobStatusUpdateRequest(BaseModel):
     status: JobStatus
     message: Optional[str] = Field(default=None, max_length=500)
+
+
+class PublicUploadShopResponse(BaseModel):
+    slug: str
+    name: str
+    is_active: bool
+    supports_a3: bool
+    supports_color: bool
+    supports_duplex: bool
+    allow_cash: bool
+    max_upload_mb: int
+    allowed_file_types: list[str]
+    pricing: PublicPricingResponse
+
+
+class PublicJobCreateResponse(BaseModel):
+    job_number: int
+    job_code: str
+    shop_slug: str
+    shop_name: str
+    status: JobStatus
+    status_token: str
+    total_amount: Decimal
+    currency: str
+    page_count_estimated: bool
+    original_filename: str
+    copies: int
+    color_mode: ColorMode
+    duplex_mode: DuplexMode
+    paper_size: PaperSize
+    page_range: str
+    total_pages: Optional[int]
+    selected_pages: Optional[int]
+    created_at: datetime
+
+
+class PublicJobStatusResponse(BaseModel):
+    job_number: int
+    job_code: str
+    shop_slug: str
+    shop_name: str
+    status: JobStatus
+    total_amount: Decimal
+    currency: str
+    page_count_estimated: bool
+    file_deleted: bool
+    failure_reason: Optional[str] = None
+    original_filename: str
+    copies: int
+    color_mode: ColorMode
+    duplex_mode: DuplexMode
+    paper_size: PaperSize
+    page_range: str
+    total_pages: Optional[int]
+    selected_pages: Optional[int]
+    created_at: datetime
+    updated_at: datetime

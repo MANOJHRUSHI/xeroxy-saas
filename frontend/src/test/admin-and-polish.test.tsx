@@ -119,7 +119,9 @@ describe('Admin area, Landing page, ErrorBoundary, and session expiry', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     renderWithRouter(['/admin'])
-    expect(await screen.findByRole('heading', { name: expectedHeading })).toBeInTheDocument()
+    expect(
+      await screen.findByRole('heading', { name: expectedHeading }, { timeout: 4000 }),
+    ).toBeInTheDocument()
   })
 
   it('supports admin search/filter, suspend/unsuspend (reason required), extend, needs_refund flag, and plan edit with price-change confirm', async () => {

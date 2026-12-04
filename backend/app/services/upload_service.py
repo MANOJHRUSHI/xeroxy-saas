@@ -54,6 +54,7 @@ TYPE_MEDIA_TYPE = {
     ".jpeg": "image/jpeg",
     ".png": "image/png",
 }
+PUBLIC_ALLOWED_UPLOAD_TYPES = {"pdf", "docx", "jpg", "png"}
 
 
 @dataclass(frozen=True)
@@ -195,6 +196,7 @@ async def validate_and_store_upload(
     upload: UploadFile,
     *,
     page_range: Optional[str] = None,
+    allowed_types: Optional[set[str]] = None,
 ) -> SavedUploadInfo:
     """Validate extension, page_range compatibility, size, real content signature, and max pages."""
     settings = get_settings()
@@ -202,10 +204,12 @@ async def validate_and_store_upload(
 
     raw_ext = Path(upload.filename or "").suffix.lower()
     expected_type = EXT_TO_TYPE.get(raw_ext)
-    if not expected_type:
+    permitted = allowed_types if allowed_types is not None else set(TYPE_CANONICAL_EXT.keys())
+    if not expected_type or expected_type not in permitted:
+        allowed_label = ", ".join(ext.upper() for ext in sorted(permitted))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported file type. Only PDF, DOC, DOCX, JPG, and PNG are allowed.",
+            detail=f"Unsupported file type. Only {allowed_label} are allowed.",
         )
 
     cleaned_range = (page_range or "").strip()
