@@ -329,6 +329,25 @@ def _next_shop_daily_job_number(db: Session, *, shop_id: uuid.UUID, today_date: 
     return int(current_max) + 1
 
 
+def _enforce_public_pending_queue_limit(db: Session, shop_id: uuid.UUID) -> None:
+    max_pending_public = get_settings().max_pending_public_jobs_per_shop
+    pending_public_count = (
+        db.scalar(
+            select(func.count(PrintJob.id)).where(
+                PrintJob.shop_id == shop_id,
+                PrintJob.customer_id.is_(None),
+                PrintJob.status == JobStatus.PENDING,
+            )
+        )
+        or 0
+    )
+    if pending_public_count >= max_pending_public:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="This shop has reached its pending walk-in upload queue limit. Please ask the shop counter or try again shortly.",
+        )
+
+
 def _create_print_job_record(
     db: Session,
     *,
@@ -349,6 +368,8 @@ def _create_print_job_record(
     ip_address: Optional[str] = None,
 ) -> tuple[PrintJob, PrintJobItem]:
     enforce_monthly_job_limit(db, shop.id)
+    if customer is None:
+        _enforce_public_pending_queue_limit(db, shop.id)
     normalized_range = (page_range or "ALL").strip() or "ALL"
 
     total_amount, selected_pages = calculate_job_price(
@@ -504,6 +525,7 @@ def check_public_shop_can_accept_job(
     """Validate public shop active/trial status, monthly limit, and options before reading upload."""
     shop, pricing = resolve_public_shop(db, shop_slug)
     enforce_monthly_job_limit(db, shop.id)
+    _enforce_public_pending_queue_limit(db, shop.id)
     validate_shop_capabilities_and_copies(
         shop=shop,
         color_mode=color_mode,

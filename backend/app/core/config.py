@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     cleanup_interval_minutes: int = Field(default=60, ge=1)
     pending_job_expiry_hours: int = Field(default=24, ge=1)
     max_pending_jobs_per_customer: int = Field(default=5, ge=1)
+    max_pending_public_jobs_per_shop: int = Field(default=50, ge=1)
     max_pages_per_job: int = Field(default=500, ge=1)
     rate_limit_enabled: bool = True
     trusted_proxy_count: int = Field(default=0, ge=0)

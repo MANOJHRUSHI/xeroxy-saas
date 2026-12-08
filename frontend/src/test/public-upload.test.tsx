@@ -96,12 +96,15 @@ describe('Public QR upload flow (/s/:slug)', () => {
   it('loads public shop without login, validates file errors, submits upload, shows #job_number and polls status', async () => {
     const user = userEvent.setup({ applyAccept: false })
     let statusCalls = 0
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input)
       if (url.endsWith('/public/shops/SHOP1001')) {
         return jsonResponse(PUBLIC_SHOP)
       }
       if (url.includes('/public/shops/SHOP1001/jobs/47/status')) {
+        expect(url).not.toContain('token=')
+        const hdrs = new Headers(init?.headers)
+        expect(hdrs.get('X-Status-Token')).toBe('unguessable-status-token-123456')
         statusCalls += 1
         return jsonResponse({
           job_number: 47,

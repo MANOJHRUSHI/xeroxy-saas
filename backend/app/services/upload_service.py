@@ -18,6 +18,8 @@ from app.core.config import get_settings
 from app.services.storage_service import get_storage_backend
 
 UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
+MAX_DOCX_XML_ENTRY_BYTES = 10 * 1024 * 1024  # 10 MB uncompressed XML cap
+MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB uncompressed DOCX archive cap
 WORDS_PER_DOCX_PAGE = 500
 DOCX_STALE_DIFF_THRESHOLD = 0.30
 _PAGE_TOKEN_RE = re.compile(r"^\d+(-\d+)?$")
@@ -76,12 +78,39 @@ def sanitize_filename(name: Optional[str], fallback: str = "document") -> str:
     return cleaned[:200] or fallback
 
 
+def _read_zip_entry_bounded(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    """Decompress a single ZIP entry safely with a strict upper bound on uncompressed bytes."""
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="DOCX document XML exceeds safe uncompressed size limit.",
+        )
+
+    chunks: list[bytes] = []
+    total_read = 0
+    with zf.open(info, "r") as handle:
+        while True:
+            chunk = handle.read(UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="DOCX document XML exceeds safe uncompressed size limit.",
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _count_docx_pages(zf: zipfile.ZipFile) -> tuple[int, bool]:
     """
     Read DOCX page count from docProps/app.xml and cross-check against word count (~500 words/page).
     Marks estimated if app.xml is missing or differs from the word estimate by more than 30%.
     """
-    doc_root = ET.fromstring(zf.read("word/document.xml"))
+    doc_bytes = _read_zip_entry_bounded(zf, "word/document.xml", MAX_DOCX_XML_ENTRY_BYTES)
+    doc_root = ET.fromstring(doc_bytes)
     text = " ".join(doc_root.itertext())
     word_count = len(text.split())
     word_estimate = max(1, math.ceil(word_count / WORDS_PER_DOCX_PAGE))
@@ -89,7 +118,8 @@ def _count_docx_pages(zf: zipfile.ZipFile) -> tuple[int, bool]:
     names = set(zf.namelist())
     if "docProps/app.xml" in names:
         try:
-            app_root = ET.fromstring(zf.read("docProps/app.xml"))
+            app_bytes = _read_zip_entry_bounded(zf, "docProps/app.xml", MAX_DOCX_XML_ENTRY_BYTES)
+            app_root = ET.fromstring(app_bytes)
             for elem in app_root.iter():
                 if elem.tag.split("}")[-1] == "Pages" and elem.text:
                     meta_pages = int(elem.text.strip())
@@ -98,6 +128,8 @@ def _count_docx_pages(zf: zipfile.ZipFile) -> tuple[int, bool]:
                         if rel_diff > DOCX_STALE_DIFF_THRESHOLD:
                             return word_estimate, True
                         return meta_pages, False
+        except HTTPException:
+            raise
         except (ET.ParseError, ValueError):
             pass
 
@@ -171,7 +203,13 @@ def _verify_file_content(
             )
         try:
             with zipfile.ZipFile(file_path, "r") as zf:
-                names = set(zf.namelist())
+                infos = zf.infolist()
+                if sum(max(0, info.file_size) for info in infos) > MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="DOCX archive exceeds safe uncompressed size limit.",
+                    )
+                names = {info.filename for info in infos}
                 if "[Content_Types].xml" not in names or "word/document.xml" not in names:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,

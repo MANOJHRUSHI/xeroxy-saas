@@ -142,6 +142,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             del response.headers["access-control-allow-credentials"]
         return response
 
+    @application.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=()",
+        )
+        return response
+
     application.include_router(auth_router)
     application.include_router(plans_router)
     application.include_router(shops_router)

@@ -488,10 +488,13 @@ export const publicUploadApi = {
     statusToken: string,
   ): Promise<PublicJobStatusResponse> {
     return apiFetch<PublicJobStatusResponse>(
-      `/public/shops/${encodeURIComponent(slug.trim().toUpperCase())}/jobs/${jobNumber}/status?token=${encodeURIComponent(statusToken)}`,
+      `/public/shops/${encodeURIComponent(slug.trim().toUpperCase())}/jobs/${jobNumber}/status`,
       {
         method: 'GET',
         auth: false,
+        headers: {
+          'X-Status-Token': statusToken,
+        },
       },
     )
   },

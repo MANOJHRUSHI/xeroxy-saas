@@ -376,3 +376,71 @@ def test_public_upload_rate_limit_per_ip_and_per_shop_and_cors(
         files={"file": ("ip31.png", png_bytes, "image/png")},
     )
     assert blocked_shop.status_code == 429
+
+
+def test_security_hardening_docx_zip_bomb_public_queue_quota_and_headers(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app.state.limiter._storage.reset()
+    shop = _register_shop(client, 6)
+    slug = shop["shop_code"]
+    owner_headers = {"Authorization": f"Bearer {shop['access_token']}"}
+
+    # 1. Security response headers present on API responses
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.headers.get("x-content-type-options") == "nosniff"
+    assert health.headers.get("x-frame-options") == "DENY"
+    assert health.headers.get("referrer-policy") == "no-referrer"
+
+    # 2. Compressed DOCX > 10 MB uncompressed XML is rejected before loading unbounded XML into RAM
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types></Types>")
+        zf.writestr("word/document.xml", "<document>" + ("A" * (11 * 1024 * 1024)) + "</document>")
+    bomb_bytes = bomb_buf.getvalue()
+    assert len(bomb_bytes) < 200 * 1024
+    bomb_res = client.post(
+        f"/public/shops/{slug}/jobs",
+        files={
+            "file": (
+                "bomb.docx",
+                bomb_bytes,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert bomb_res.status_code == 400
+    assert "uncompressed size limit" in bomb_res.json()["detail"].lower()
+
+    # 3. Pending public walk-in cap blocks flooding and unpaid PENDING public jobs do not burn monthly quota
+    monkeypatch.setenv("MAX_PENDING_PUBLIC_JOBS_PER_SHOP", "2")
+    get_settings.cache_clear()
+    png_bytes = b"\x89PNG\r\n\x1a\nimg"
+    first = client.post(
+        f"/public/shops/{slug}/jobs",
+        files={"file": ("p1.png", png_bytes, "image/png")},
+    )
+    assert first.status_code == 201
+    second = client.post(
+        f"/public/shops/{slug}/jobs",
+        files={"file": ("p2.png", png_bytes, "image/png")},
+    )
+    assert second.status_code == 201
+    third = client.post(
+        f"/public/shops/{slug}/jobs",
+        files={"file": ("p3.png", png_bytes, "image/png")},
+    )
+    assert third.status_code == 429
+
+    # Unpaid PENDING public uploads must not consume shop's monthly plan quota
+    sub_before = client.get("/owner/subscription", headers=owner_headers).json()
+    assert sub_before["jobs_used_this_month"] == 0
+
+    # Once owner marks one cash-paid, it counts toward monthly usage
+    owner_jobs = client.get("/owner/jobs", headers=owner_headers).json()
+    paid = client.patch(f"/owner/jobs/{owner_jobs[0]['id']}/mark-cash-paid", headers=owner_headers)
+    assert paid.status_code == 200
+    sub_after = client.get("/owner/subscription", headers=owner_headers).json()
+    assert sub_after["jobs_used_this_month"] == 1

@@ -326,13 +326,17 @@ def refresh_tokens(db: Session, refresh_token: str) -> TokenResponse:
         ) from exc
 
     jti = decoded.get("jti")
-    if not jti or db.scalar(select(RevokedToken.jti).where(RevokedToken.jti == jti)):
+    if not jti:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token has been revoked.",
+            detail="Invalid or expired refresh token.",
         )
 
-    user = db.scalar(select(User).where(User.id == user_id, User.is_active.is_(True)))
+    user = db.scalar(
+        select(User)
+        .where(User.id == user_id, User.is_active.is_(True))
+        .with_for_update()
+    )
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -345,8 +349,21 @@ def refresh_tokens(db: Session, refresh_token: str) -> TokenResponse:
             detail="Token has been invalidated. Please log in again.",
         )
 
+    if db.scalar(select(RevokedToken.jti).where(RevokedToken.jti == jti)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has been revoked.",
+        )
+
     _revoke_decoded_token(db, decoded)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has been revoked.",
+        ) from exc
     return _issue_token_pair(db, user)
 
 

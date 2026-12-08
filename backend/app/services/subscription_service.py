@@ -6,7 +6,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -266,7 +266,9 @@ def get_shop_usage(
         db.scalar(select(func.count(Device.id)).where(*device_conditions)) or 0
     )
     month_start_utc, month_end_utc, _ = _shop_month_bounds_utc(now)
-    # Count only jobs that are NOT REJECTED, CANCELLED, EXPIRED, or PAYMENT_PENDING in SHOP_TIMEZONE calendar month.
+    # Count only jobs that are NOT REJECTED, CANCELLED, EXPIRED, PAYMENT_PENDING,
+    # and exclude unaccepted anonymous public QR PENDING jobs so unauthenticated spam
+    # cannot exhaust a shop's monthly plan quota before counter payment/acceptance.
     jobs_this_month = (
         db.scalar(
             select(func.count(PrintJob.id)).where(
@@ -274,6 +276,10 @@ def get_shop_usage(
                 PrintJob.created_at >= month_start_utc,
                 PrintJob.created_at < month_end_utc,
                 PrintJob.status.notin_(NON_COUNTED_JOB_STATUSES),
+                or_(
+                    PrintJob.status != JobStatus.PENDING,
+                    PrintJob.customer_id.is_not(None),
+                ),
             )
         )
         or 0
