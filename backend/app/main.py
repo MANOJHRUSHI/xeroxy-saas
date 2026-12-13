@@ -36,7 +36,6 @@ async def _background_cleanup_loop(
     """Periodically run expired-file cleanup in a worker thread without blocking asyncio."""
     while True:
         try:
-            await asyncio.sleep(interval_seconds)
             await asyncio.to_thread(
                 run_cleanup_with_lock,
                 session_factory,
@@ -46,6 +45,7 @@ async def _background_cleanup_loop(
             raise
         except Exception as exc:
             logger.warning("Scheduled file cleanup failed: %s", exc)
+        await asyncio.sleep(interval_seconds)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

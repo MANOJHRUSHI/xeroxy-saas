@@ -1,16 +1,18 @@
+import argparse
 from datetime import datetime, timedelta, timezone
 import logging
 import threading
+import time
 from typing import Optional
 
-from sqlalchemy import select, text
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import or_, select, text
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.db.session import create_db_engine
 from app.models.enums import ActorType, JobStatus
-from app.models.job import PrintJob, PrintJobItem, PrintJobLog
-from app.services.storage_service import StorageBackend, get_storage_backend
+from app.models.job import PrintJob, PrintJobLog
+from app.services.storage_service import StorageBackend, StorageError, get_storage_backend
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,7 @@ def cleanup_expired_files(
     *,
     now: Optional[datetime] = None,
     storage: Optional[StorageBackend] = None,
+    dry_run: bool = False,
 ) -> int:
     """
     Safely clean up stored print files using the configured StorageBackend:
@@ -49,45 +52,59 @@ def cleanup_expired_files(
     - For PENDING jobs older than PENDING_JOB_EXPIRY_HOURS, mark EXPIRED first, then delete file.
     - For COMPLETED/CANCELLED/REJECTED jobs older than FILE_RETENTION_DAYS (or past expires_at),
       and EXPIRED jobs, delete file and set file_deleted=True.
-    Idempotent. Returns the number of jobs whose files were cleaned up.
+    - When dry_run=True, evaluate and return the cleanable job count without deleting files or mutating DB.
+    Idempotent. Returns the number of jobs whose files were (or would be) cleaned up.
     """
+    started = time.monotonic()
     settings = get_settings()
-    backend = storage or get_storage_backend(settings)
+    backend = None if dry_run else (storage or get_storage_backend(settings))
     current_time = now or datetime.now(timezone.utc)
     retention_cutoff = current_time - timedelta(days=settings.file_retention_days)
     pending_cutoff = current_time - timedelta(hours=settings.pending_job_expiry_hours)
 
     jobs = db.scalars(
-        select(PrintJob).where(PrintJob.file_deleted.is_(False))
+        select(PrintJob)
+        .options(selectinload(PrintJob.items))
+        .where(
+            PrintJob.file_deleted.is_(False),
+            or_(
+                PrintJob.status != JobStatus.PENDING,
+                PrintJob.created_at <= pending_cutoff,
+            ),
+        )
     ).all()
 
+    jobs_examined = len(jobs)
     deleted_jobs = 0
     deleted_files = 0
+    failed_files = 0
+    has_db_changes = False
+
     for job in jobs:
         if job.status in ACTIVE_PROTECTED_STATUSES:
             continue
 
-        items = db.scalars(
-            select(PrintJobItem).where(PrintJobItem.print_job_id == job.id)
-        ).all()
+        items = list(job.items)
         if not items:
             continue
 
         if job.status == JobStatus.PENDING:
             if _to_utc(job.created_at) > pending_cutoff:
                 continue
-            # First mark the job EXPIRED, then delete its file
-            job.status = JobStatus.EXPIRED
-            db.add(
-                PrintJobLog(
-                    print_job_id=job.id,
-                    actor_type=ActorType.SYSTEM,
-                    actor_id=None,
-                    previous_status=JobStatus.PENDING.value,
-                    new_status=JobStatus.EXPIRED.value,
-                    message="Pending job expired after retention window.",
+            if not dry_run:
+                # First mark the job EXPIRED, then delete its file
+                job.status = JobStatus.EXPIRED
+                db.add(
+                    PrintJobLog(
+                        print_job_id=job.id,
+                        actor_type=ActorType.SYSTEM,
+                        actor_id=None,
+                        previous_status=JobStatus.PENDING.value,
+                        new_status=JobStatus.EXPIRED.value,
+                        message="Pending job expired after retention window.",
+                    )
                 )
-            )
+                has_db_changes = True
             should_delete = True
         elif job.status == JobStatus.EXPIRED:
             should_delete = True
@@ -101,10 +118,31 @@ def cleanup_expired_files(
         if not should_delete:
             continue
 
+        if dry_run:
+            deleted_files += len(items)
+            deleted_jobs += 1
+            continue
+
+        assert backend is not None
+        job_had_failure = False
         for item in items:
-            backend.delete(item.storage_path)
+            try:
+                backend.delete(item.storage_path)
+            except (StorageError, Exception) as exc:
+                failed_files += 1
+                job_had_failure = True
+                logger.warning(
+                    "Failed to delete file %s for job %s (%s): %s",
+                    item.stored_filename,
+                    job.job_code,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
+
             if item.file_deleted_at is None:
                 item.file_deleted_at = current_time
+            has_db_changes = True
             deleted_files += 1
             logger.info(
                 "Deleted file %s for job %s (status=%s)",
@@ -113,13 +151,24 @@ def cleanup_expired_files(
                 job.status.value,
             )
 
-        job.file_deleted = True
-        deleted_jobs += 1
+        if not job_had_failure:
+            job.file_deleted = True
+            has_db_changes = True
+            deleted_jobs += 1
 
-    if deleted_jobs > 0:
+    if has_db_changes and not dry_run:
         db.commit()
 
-    logger.info("Cleanup finished: deleted %d file(s) across %d job(s).", deleted_files, deleted_jobs)
+    duration_s = time.monotonic() - started
+    logger.info(
+        "Cleanup %ssummary: jobs_examined=%d, jobs_cleaned=%d, files_deleted=%d, files_failed=%d, duration=%.3fs.",
+        "(dry-run) " if dry_run else "",
+        jobs_examined,
+        deleted_jobs,
+        deleted_files,
+        failed_files,
+        duration_s,
+    )
     return deleted_jobs
 
 
@@ -128,6 +177,7 @@ def run_cleanup_with_lock(
     *,
     now: Optional[datetime] = None,
     storage: Optional[StorageBackend] = None,
+    dry_run: bool = False,
 ) -> Optional[int]:
     """
     Execute cleanup_expired_files guarded by a non-blocking process lock and, on PostgreSQL,
@@ -154,7 +204,7 @@ def run_cleanup_with_lock(
                     logger.info("Cleanup skipped: another instance holds the PostgreSQL advisory lock.")
                     return None
             try:
-                return cleanup_expired_files(db, now=now, storage=storage)
+                return cleanup_expired_files(db, now=now, storage=storage, dry_run=dry_run)
             finally:
                 if is_postgres and advisory_acquired:
                     try:
@@ -169,6 +219,14 @@ def run_cleanup_with_lock(
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Clean up expired print job files.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report how many jobs would be cleaned up without deleting files or modifying the database.",
+    )
+    args = parser.parse_args()
+
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     get_settings.cache_clear()
     settings = Settings()
@@ -180,12 +238,18 @@ def main() -> int:
         expire_on_commit=False,
     )
     try:
-        count = run_cleanup_with_lock(SessionFactory, storage=get_storage_backend(settings))
+        count = run_cleanup_with_lock(
+            SessionFactory,
+            storage=get_storage_backend(settings),
+            dry_run=args.dry_run,
+        )
     finally:
         engine.dispose()
 
     if count is None:
         print("Cleanup skipped because another worker holds the lock.")
+    elif args.dry_run:
+        print(f"Dry run: would clean up {count} job(s)")
     else:
         print(f"Cleaned up files for {count} job(s).")
     return 0

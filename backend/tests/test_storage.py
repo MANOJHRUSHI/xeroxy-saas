@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import io
 import logging
 from pathlib import Path
+import sys
 from unittest.mock import MagicMock
 import uuid
 
@@ -10,7 +12,7 @@ import httpx
 from pydantic import ValidationError
 from pypdf import PdfWriter
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -18,7 +20,8 @@ from app.main import create_app
 from app.models.enums import DeviceStatus, JobStatus
 from app.models.job import PrintJob, PrintJobItem
 from app.models.shop import QRCode, Shop
-from app.scripts.cleanup_files import cleanup_expired_files, run_cleanup_with_lock
+from app.models.user import User
+from app.scripts.cleanup_files import cleanup_expired_files, main as cleanup_main, run_cleanup_with_lock
 from app.services.storage_service import (
     LocalStorageBackend,
     StorageError,
@@ -418,3 +421,357 @@ def test_background_cleanup_asyncio_loop_runs_and_cancels_cleanly(
             )
         )
     assert len(calls) == 2
+
+
+def _seed_cleanup_shop(db: Session, suffix: str) -> Shop:
+    owner = User(
+        email=f"cleanup_{suffix}@example.com",
+        full_name="Cleanup Owner",
+        mobile="9876500000",
+        password_hash="hash",
+        role="SHOP_OWNER",
+        is_active=True,
+        email_verified=True,
+    )
+    db.add(owner)
+    db.flush()
+    shop = Shop(
+        shop_code=f"CLN{suffix.upper()}",
+        owner_id=owner.id,
+        name="Cleanup Print",
+        mobile="9876500000",
+        email=owner.email,
+        address="1 Test Road",
+        is_active=True,
+    )
+    db.add(shop)
+    db.flush()
+    return shop
+
+
+def _seed_job_with_item(
+    db: Session,
+    shop: Shop,
+    *,
+    code: str,
+    status: JobStatus,
+    created_at: datetime,
+    updated_at: datetime,
+    expires_at: datetime,
+) -> tuple[PrintJob, PrintJobItem]:
+    job = PrintJob(
+        job_code=code,
+        shop_id=shop.id,
+        status=status,
+        total_amount=Decimal("10.00"),
+        currency="INR",
+        file_deleted=False,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+    db.add(job)
+    db.flush()
+    item = PrintJobItem(
+        print_job_id=job.id,
+        shop_id=shop.id,
+        original_filename=f"{code}.pdf",
+        stored_filename=f"{code}.pdf",
+        storage_path=f"uploads/{code}.pdf",
+        file_size_bytes=123,
+        sha256_hash="0" * 64,
+        expires_at=expires_at,
+    )
+    db.add(item)
+    db.flush()
+    return job, item
+
+
+def test_background_cleanup_runs_before_first_sleep_and_survives_error(
+    db_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import asyncio
+    from app.main import _background_cleanup_loop
+
+    events: list[str] = []
+
+    def fake_run(session_factory, *, storage=None):
+        events.append("cleanup")
+        if len(events) == 1:
+            raise RuntimeError("transient db error")
+        return 0
+
+    async def fake_sleep(seconds: float) -> None:
+        events.append(f"sleep:{int(seconds)}")
+        if len([e for e in events if e.startswith("sleep:")]) >= 2:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr("app.main.run_cleanup_with_lock", fake_run)
+    monkeypatch.setattr("app.main.asyncio.sleep", fake_sleep)
+
+    caplog.set_level(logging.WARNING)
+    settings = Settings(_env_file=None, app_env="development")
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            _background_cleanup_loop(
+                interval_seconds=60,
+                session_factory=db_session_factory,
+                settings=settings,
+            )
+        )
+
+    assert events == ["cleanup", "sleep:60", "cleanup", "sleep:60"]
+    assert any("Scheduled file cleanup failed" in rec.message for rec in caplog.records)
+
+
+def test_cleanup_per_file_error_isolation_logs_warning_and_commits_others(
+    db_session_factory: sessionmaker[Session],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime.now(timezone.utc)
+    old_time = now - timedelta(days=3)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "err1")
+        j_fail, i_fail = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-FAIL1",
+            status=JobStatus.COMPLETED,
+            created_at=old_time,
+            updated_at=old_time,
+            expires_at=old_time,
+        )
+        j_ok, i_ok = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-OK1",
+            status=JobStatus.COMPLETED,
+            created_at=old_time,
+            updated_at=old_time,
+            expires_at=old_time,
+        )
+        fail_id, ok_id = j_fail.id, j_ok.id
+        fail_item_id, ok_item_id = i_fail.id, i_ok.id
+        db.commit()
+
+    deleted_paths: list[str] = []
+
+    class PartialFailBackend:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            if "JOB-FAIL1" in stored_ref:
+                raise StorageError("Supabase delete rejected with HTTP 500.")
+            deleted_paths.append(stored_ref)
+
+    caplog.set_level(logging.INFO)
+    with db_session_factory() as db:
+        cleaned = cleanup_expired_files(db, now=now, storage=PartialFailBackend())
+        assert cleaned == 1
+
+    assert deleted_paths == ["uploads/JOB-OK1.pdf"]
+
+    with db_session_factory() as db:
+        refreshed_fail = db.scalar(select(PrintJob).where(PrintJob.id == fail_id))
+        refreshed_fail_item = db.scalar(select(PrintJobItem).where(PrintJobItem.id == fail_item_id))
+        refreshed_ok = db.scalar(select(PrintJob).where(PrintJob.id == ok_id))
+        refreshed_ok_item = db.scalar(select(PrintJobItem).where(PrintJobItem.id == ok_item_id))
+        assert refreshed_fail is not None and refreshed_fail.file_deleted is False
+        assert refreshed_fail_item is not None and refreshed_fail_item.file_deleted_at is None
+        assert refreshed_ok is not None and refreshed_ok.file_deleted is True
+        assert refreshed_ok_item is not None and refreshed_ok_item.file_deleted_at is not None
+
+    warning_msgs = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any(
+        "JOB-FAIL1" in msg and "JOB-FAIL1.pdf" in msg and "StorageError" in msg
+        for msg in warning_msgs
+    )
+    info_msgs = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.INFO]
+    assert any(
+        "jobs_examined=2" in msg
+        and "files_deleted=1" in msg
+        and "files_failed=1" in msg
+        and "duration=" in msg
+        for msg in info_msgs
+    )
+
+
+def test_cleanup_dry_run_makes_no_deletes_and_no_db_commits(
+    db_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    now = datetime.now(timezone.utc)
+    old_time = now - timedelta(days=3)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "dry1")
+        j_pending, i_pending = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-DRY-P",
+            status=JobStatus.PENDING,
+            created_at=old_time,
+            updated_at=old_time,
+            expires_at=old_time,
+        )
+        j_done, i_done = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-DRY-C",
+            status=JobStatus.COMPLETED,
+            created_at=old_time,
+            updated_at=old_time,
+            expires_at=old_time,
+        )
+        p_id, d_id = j_pending.id, j_done.id
+        pi_id, di_id = i_pending.id, i_done.id
+        db.commit()
+
+    delete_calls: list[str] = []
+
+    class SpyStorageBackend:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            delete_calls.append(stored_ref)
+
+    with db_session_factory() as db:
+        count = cleanup_expired_files(db, now=now, storage=SpyStorageBackend(), dry_run=True)
+        assert count == 2
+
+    assert delete_calls == []
+    assert run_cleanup_with_lock(db_session_factory, now=now, storage=SpyStorageBackend(), dry_run=True) == 2
+    assert delete_calls == []
+
+    # Verify DB state was never mutated or committed
+    with db_session_factory() as db:
+        rp = db.scalar(select(PrintJob).where(PrintJob.id == p_id))
+        rpi = db.scalar(select(PrintJobItem).where(PrintJobItem.id == pi_id))
+        rd = db.scalar(select(PrintJob).where(PrintJob.id == d_id))
+        rdi = db.scalar(select(PrintJobItem).where(PrintJobItem.id == di_id))
+        assert rp is not None and rp.status == JobStatus.PENDING and rp.file_deleted is False
+        assert rpi is not None and rpi.file_deleted_at is None
+        assert rd is not None and rd.status == JobStatus.COMPLETED and rd.file_deleted is False
+        assert rdi is not None and rdi.file_deleted_at is None
+
+    # Verify CLI --dry-run prints expected summary
+    monkeypatch.setattr(sys, "argv", ["cleanup_files.py", "--dry-run"])
+    monkeypatch.setattr("app.scripts.cleanup_files.get_storage_backend", lambda *_args, **_kw: SpyStorageBackend())
+    assert cleanup_main() == 0
+    captured = capsys.readouterr().out
+    assert "Dry run: would clean up 2 job(s)" in captured
+    assert delete_calls == []
+
+
+def test_cleanup_avoids_n_plus_1_item_queries_and_skips_fresh_pending_in_sql(
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    now = datetime.now(timezone.utc)
+    old_time = now - timedelta(days=3)
+    fresh_time = now - timedelta(minutes=10)
+
+    class NoopStorage:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            return None
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "n1q")
+        for idx in range(2):
+            _seed_job_with_item(
+                db,
+                shop,
+                code=f"JOB-BATCH1-{idx}",
+                status=JobStatus.COMPLETED,
+                created_at=old_time,
+                updated_at=old_time,
+                expires_at=old_time,
+            )
+        # Fresh PENDING job should be filtered out in SQL (not loaded at all)
+        fresh_job, _ = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-FRESH-P",
+            status=JobStatus.PENDING,
+            created_at=fresh_time,
+            updated_at=fresh_time,
+            expires_at=now + timedelta(hours=23),
+        )
+        fresh_id = fresh_job.id
+        db.commit()
+
+    def _run_and_count_queries() -> tuple[int, int, int]:
+        select_statements: list[str] = []
+        engine = db_session_factory.kw["bind"]
+
+        def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                select_statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", _before_cursor_execute)
+        try:
+            with db_session_factory() as db:
+                cleaned = cleanup_expired_files(db, now=now, storage=NoopStorage())
+        finally:
+            event.remove(engine, "before_cursor_execute", _before_cursor_execute)
+
+        item_queries = sum(1 for sql in select_statements if "FROM print_job_items" in sql)
+        return cleaned, len(select_statements), item_queries
+
+    cleaned_2, total_selects_2, item_queries_2 = _run_and_count_queries()
+    assert cleaned_2 == 2
+    assert item_queries_2 == 1
+    assert total_selects_2 == 2
+
+    # Add 10 more cleanable jobs -> item query count and total SELECT count must remain constant
+    with db_session_factory() as db:
+        shop = db.scalar(select(Shop).where(Shop.shop_code == "CLNN1Q"))
+        assert shop is not None
+        for idx in range(10):
+            _seed_job_with_item(
+                db,
+                shop,
+                code=f"JOB-BATCH2-{idx}",
+                status=JobStatus.COMPLETED,
+                created_at=old_time,
+                updated_at=old_time,
+                expires_at=old_time,
+            )
+        db.commit()
+
+    cleaned_10, total_selects_10, item_queries_10 = _run_and_count_queries()
+    assert cleaned_10 == 10
+    assert item_queries_10 == 1
+    assert total_selects_10 == 2
+
+    # Fresh PENDING job must remain untouched
+    with db_session_factory() as db:
+        still_fresh = db.scalar(select(PrintJob).where(PrintJob.id == fresh_id))
+        assert still_fresh is not None
+        assert still_fresh.status == JobStatus.PENDING
+        assert still_fresh.file_deleted is False
