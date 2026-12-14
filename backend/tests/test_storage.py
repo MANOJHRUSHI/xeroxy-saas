@@ -17,8 +17,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.main import create_app
-from app.models.enums import DeviceStatus, JobStatus
-from app.models.job import PrintJob, PrintJobItem
+from app.models.enums import ActorType, DeviceStatus, JobStatus
+from app.models.job import PrintJob, PrintJobItem, PrintJobLog
 from app.models.shop import QRCode, Shop
 from app.models.user import User
 from app.scripts.cleanup_files import cleanup_expired_files, main as cleanup_main, run_cleanup_with_lock
@@ -775,3 +775,237 @@ def test_cleanup_avoids_n_plus_1_item_queries_and_skips_fresh_pending_in_sql(
         assert still_fresh is not None
         assert still_fresh.status == JobStatus.PENDING
         assert still_fresh.file_deleted is False
+
+
+def test_cleanup_permanent_failure_reaches_cap_logs_error_and_stops_retrying(
+    db_session_factory: sessionmaker[Session],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.scripts.cleanup_files import MAX_FILE_DELETE_ATTEMPTS
+
+    now = datetime.now(timezone.utc)
+    old_time = now - timedelta(days=3)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "cap1")
+        job, item = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-CAP1",
+            status=JobStatus.COMPLETED,
+            created_at=old_time,
+            updated_at=old_time,
+            expires_at=old_time,
+        )
+        job_id = job.id
+        item_id = item.id
+        db.commit()
+
+    delete_calls: list[str] = []
+
+    class AlwaysFailBackend:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            delete_calls.append(stored_ref)
+            raise StorageError("persistent storage outage")
+
+    caplog.set_level(logging.INFO)
+    for attempt in range(1, MAX_FILE_DELETE_ATTEMPTS + 1):
+        with db_session_factory() as db:
+            cleaned = cleanup_expired_files(db, now=now, storage=AlwaysFailBackend())
+            assert cleaned == 0
+
+        with db_session_factory() as db:
+            refreshed = db.scalar(select(PrintJob).where(PrintJob.id == job_id))
+            refreshed_item = db.scalar(select(PrintJobItem).where(PrintJobItem.id == item_id))
+            logs = db.scalars(select(PrintJobLog).where(PrintJobLog.print_job_id == job_id)).all()
+            assert refreshed is not None
+            assert refreshed.file_deleted is False
+            assert refreshed.file_delete_attempts == attempt
+            assert refreshed_item is not None and refreshed_item.file_deleted_at is None
+            if attempt < MAX_FILE_DELETE_ATTEMPTS:
+                assert len(logs) == 0
+            else:
+                assert len(logs) == 1
+                assert logs[0].actor_type == ActorType.SYSTEM
+                assert logs[0].previous_status == JobStatus.COMPLETED.value
+                assert logs[0].new_status == JobStatus.COMPLETED.value
+                assert "JOB-CAP1" in logs[0].message
+                assert "JOB-CAP1.pdf" in logs[0].message
+                assert "StorageError" in logs[0].message
+                assert str(MAX_FILE_DELETE_ATTEMPTS) in logs[0].message
+
+    error_msgs = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert len(error_msgs) == 1
+    assert "JOB-CAP1" in error_msgs[0]
+    assert "JOB-CAP1.pdf" in error_msgs[0]
+    assert "StorageError" in error_msgs[0]
+    assert any("jobs_failed=1" in rec.getMessage() for rec in caplog.records)
+
+    # Next run skips the capped job completely in SQL
+    calls_before_skip = len(delete_calls)
+    caplog.clear()
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=AlwaysFailBackend()) == 0
+    assert len(delete_calls) == calls_before_skip
+    assert any("jobs_examined=0" in rec.getMessage() for rec in caplog.records)
+
+
+def test_cleanup_naive_now_matches_aware_now_in_sql(
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    aware_now = datetime(2026, 12, 13, 18, 0, 0, tzinfo=timezone.utc)
+    naive_now = aware_now.replace(tzinfo=None)
+    stale_created = aware_now - timedelta(hours=25)
+    fresh_created = aware_now - timedelta(hours=23)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "tz1")
+        j_stale, _ = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-TZ-STALE",
+            status=JobStatus.PENDING,
+            created_at=stale_created,
+            updated_at=stale_created,
+            expires_at=stale_created,
+        )
+        j_fresh, _ = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-TZ-FRESH",
+            status=JobStatus.PENDING,
+            created_at=fresh_created,
+            updated_at=fresh_created,
+            expires_at=fresh_created + timedelta(hours=24),
+        )
+        stale_id, fresh_id = j_stale.id, j_fresh.id
+        db.commit()
+
+    class NoopStorage:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            return None
+
+    with db_session_factory() as db:
+        dry_aware = cleanup_expired_files(db, now=aware_now, storage=NoopStorage(), dry_run=True)
+    with db_session_factory() as db:
+        dry_naive = cleanup_expired_files(db, now=naive_now, storage=NoopStorage(), dry_run=True)
+    assert dry_naive == dry_aware == 1
+
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=naive_now, storage=NoopStorage()) == 1
+
+    with db_session_factory() as db:
+        r_stale = db.scalar(select(PrintJob).where(PrintJob.id == stale_id))
+        r_fresh = db.scalar(select(PrintJob).where(PrintJob.id == fresh_id))
+        assert r_stale is not None and r_stale.status == JobStatus.EXPIRED and r_stale.file_deleted is True
+        assert r_fresh is not None and r_fresh.status == JobStatus.PENDING and r_fresh.file_deleted is False
+
+
+def test_cleanup_limit_caps_jobs_per_run_and_dry_run_counts_match_without_recounting(
+    db_session_factory: sessionmaker[Session],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime.now(timezone.utc)
+    old_time = now - timedelta(days=3)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "lim1")
+        for idx in range(4):
+            ts = old_time + timedelta(minutes=idx)
+            _seed_job_with_item(
+                db,
+                shop,
+                code=f"JOB-LIM-{idx}",
+                status=JobStatus.COMPLETED,
+                created_at=ts,
+                updated_at=ts,
+                expires_at=ts,
+            )
+        # Job with 2 items where item 1 was already deleted previously -> only item 2 should be counted
+        j_multi, i_multi_1 = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-MULTI-1",
+            status=JobStatus.COMPLETED,
+            created_at=old_time + timedelta(minutes=10),
+            updated_at=old_time + timedelta(minutes=10),
+            expires_at=old_time + timedelta(minutes=10),
+        )
+        i_multi_1.file_deleted_at = old_time + timedelta(hours=1)
+        db.add(
+            PrintJobItem(
+                print_job_id=j_multi.id,
+                shop_id=shop.id,
+                original_filename="JOB-MULTI-2.pdf",
+                stored_filename="JOB-MULTI-2.pdf",
+                storage_path="uploads/JOB-MULTI-2.pdf",
+                file_size_bytes=123,
+                sha256_hash="1" * 64,
+                expires_at=old_time + timedelta(minutes=10),
+            )
+        )
+        db.commit()
+
+    class NoopStorage:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            return None
+
+    caplog.set_level(logging.INFO)
+
+    # Dry-run across all 5 jobs: should report 5 jobs and 5 un-deleted files (not 6)
+    with db_session_factory() as db:
+        dry_count = cleanup_expired_files(db, now=now, storage=NoopStorage(), dry_run=True)
+        assert dry_count == 5
+    assert any(
+        "(dry-run)" in rec.getMessage() and "jobs_cleaned=5" in rec.getMessage() and "files_deleted=5" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Batch limit=2 processes oldest 2 first, then next 2, then last 1 (total 5)
+    caplog.clear()
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=NoopStorage(), limit=2) == 2
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=NoopStorage(), limit=2) == 2
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=NoopStorage(), limit=2) == 1
+
+    real_summaries = [rec.getMessage() for rec in caplog.records if "Cleanup summary:" in rec.getMessage()]
+    assert len(real_summaries) == 3
+    assert "files_deleted=1" in real_summaries[2]
+
+    # Re-run does not re-count any previously cleaned jobs or items
+    caplog.clear()
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=NoopStorage()) == 0
+    assert any(
+        "jobs_cleaned=0" in rec.getMessage() and "files_deleted=0" in rec.getMessage()
+        for rec in caplog.records
+    )

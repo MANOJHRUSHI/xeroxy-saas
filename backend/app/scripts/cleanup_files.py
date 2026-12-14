@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 # Fixed advisory lock key for multi-instance PostgreSQL cleanup coordination
 CLEANUP_ADVISORY_LOCK_ID = 73910421
+MAX_FILE_DELETE_ATTEMPTS = 5
+CLEANUP_BATCH_SIZE = 500
 _local_cleanup_lock = threading.Lock()
 
 ACTIVE_PROTECTED_STATUSES = {
@@ -45,6 +47,7 @@ def cleanup_expired_files(
     now: Optional[datetime] = None,
     storage: Optional[StorageBackend] = None,
     dry_run: bool = False,
+    limit: int = CLEANUP_BATCH_SIZE,
 ) -> int:
     """
     Safely clean up stored print files using the configured StorageBackend:
@@ -58,7 +61,7 @@ def cleanup_expired_files(
     started = time.monotonic()
     settings = get_settings()
     backend = None if dry_run else (storage or get_storage_backend(settings))
-    current_time = now or datetime.now(timezone.utc)
+    current_time = _to_utc(now) if now is not None else datetime.now(timezone.utc)
     retention_cutoff = current_time - timedelta(days=settings.file_retention_days)
     pending_cutoff = current_time - timedelta(hours=settings.pending_job_expiry_hours)
 
@@ -67,15 +70,19 @@ def cleanup_expired_files(
         .options(selectinload(PrintJob.items))
         .where(
             PrintJob.file_deleted.is_(False),
+            PrintJob.file_delete_attempts < MAX_FILE_DELETE_ATTEMPTS,
             or_(
                 PrintJob.status != JobStatus.PENDING,
                 PrintJob.created_at <= pending_cutoff,
             ),
         )
+        .order_by(PrintJob.created_at)
+        .limit(limit)
     ).all()
 
     jobs_examined = len(jobs)
     deleted_jobs = 0
+    jobs_failed = 0
     deleted_files = 0
     failed_files = 0
     has_db_changes = False
@@ -119,31 +126,37 @@ def cleanup_expired_files(
             continue
 
         if dry_run:
-            deleted_files += len(items)
+            deleted_files += sum(1 for item in items if item.file_deleted_at is None)
             deleted_jobs += 1
             continue
 
         assert backend is not None
         job_had_failure = False
+        last_failed_filename = ""
+        last_error_type = ""
         for item in items:
             try:
                 backend.delete(item.storage_path)
             except (StorageError, Exception) as exc:
                 failed_files += 1
                 job_had_failure = True
+                last_failed_filename = item.stored_filename
+                last_error_type = type(exc).__name__
+                job.file_delete_attempts += 1
+                has_db_changes = True
                 logger.warning(
                     "Failed to delete file %s for job %s (%s): %s",
                     item.stored_filename,
                     job.job_code,
-                    type(exc).__name__,
+                    last_error_type,
                     exc,
                 )
                 continue
 
             if item.file_deleted_at is None:
                 item.file_deleted_at = current_time
-            has_db_changes = True
-            deleted_files += 1
+                has_db_changes = True
+                deleted_files += 1
             logger.info(
                 "Deleted file %s for job %s (status=%s)",
                 item.stored_filename,
@@ -151,7 +164,27 @@ def cleanup_expired_files(
                 job.status.value,
             )
 
-        if not job_had_failure:
+        if job_had_failure:
+            jobs_failed += 1
+            if job.file_delete_attempts >= MAX_FILE_DELETE_ATTEMPTS:
+                cap_msg = (
+                    f"Permanent file deletion failure for job {job.job_code} "
+                    f"(file={last_failed_filename}, error={last_error_type}) "
+                    f"after {job.file_delete_attempts} attempts."
+                )
+                db.add(
+                    PrintJobLog(
+                        print_job_id=job.id,
+                        actor_type=ActorType.SYSTEM,
+                        actor_id=None,
+                        previous_status=job.status.value,
+                        new_status=job.status.value,
+                        message=cap_msg,
+                    )
+                )
+                has_db_changes = True
+                logger.error(cap_msg)
+        else:
             job.file_deleted = True
             has_db_changes = True
             deleted_jobs += 1
@@ -161,10 +194,11 @@ def cleanup_expired_files(
 
     duration_s = time.monotonic() - started
     logger.info(
-        "Cleanup %ssummary: jobs_examined=%d, jobs_cleaned=%d, files_deleted=%d, files_failed=%d, duration=%.3fs.",
+        "Cleanup %ssummary: jobs_examined=%d, jobs_cleaned=%d, jobs_failed=%d, files_deleted=%d, files_failed=%d, duration=%.3fs.",
         "(dry-run) " if dry_run else "",
         jobs_examined,
         deleted_jobs,
+        jobs_failed,
         deleted_files,
         failed_files,
         duration_s,

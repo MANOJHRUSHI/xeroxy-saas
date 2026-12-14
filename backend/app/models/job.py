@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -60,6 +61,7 @@ class PrintJob(Base, TimestampMixin):
             "job_number",
             name="uq_print_jobs_shop_date_number",
         ),
+        Index("ix_print_jobs_file_deleted_status", "file_deleted", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -97,6 +99,9 @@ class PrintJob(Base, TimestampMixin):
     locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     lock_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    file_delete_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     failure_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     order = relationship("Order", back_populates="print_job", uselist=False, foreign_keys="Order.print_job_id")
