@@ -740,7 +740,9 @@ def test_cleanup_avoids_n_plus_1_item_queries_and_skips_fresh_pending_in_sql(
         finally:
             event.remove(engine, "before_cursor_execute", _before_cursor_execute)
 
-        item_queries = sum(1 for sql in select_statements if "FROM print_job_items" in sql)
+        item_queries = sum(
+            1 for sql in select_statements if sql.lstrip().startswith("SELECT print_job_items.")
+        )
         return cleaned, len(select_statements), item_queries
 
     cleaned_2, total_selects_2, item_queries_2 = _run_and_count_queries()
@@ -1009,3 +1011,258 @@ def test_cleanup_limit_caps_jobs_per_run_and_dry_run_counts_match_without_recoun
         "jobs_cleaned=0" in rec.getMessage() and "files_deleted=0" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+def test_cleanup_window_not_starved_by_500_plus_uncleanable_jobs(
+    db_session_factory: sessionmaker[Session],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime.now(timezone.utc)
+    older_time = now - timedelta(days=3)
+    fresh_time = now - timedelta(minutes=30)
+    future_expiry = now + timedelta(hours=20)
+    cleanable_time = now - timedelta(days=2)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "starv1")
+        # 520 older uncleanable jobs in front of the cleanable job:
+        # 200 ACCEPTED (active-protected), 200 fresh COMPLETED (within retention), 120 zero-item COMPLETED
+        for idx in range(200):
+            ts = older_time + timedelta(seconds=idx)
+            _seed_job_with_item(
+                db,
+                shop,
+                code=f"JOB-ACT-{idx}",
+                status=JobStatus.ACCEPTED,
+                created_at=ts,
+                updated_at=ts,
+                expires_at=ts,
+            )
+            _seed_job_with_item(
+                db,
+                shop,
+                code=f"JOB-FTERM-{idx}",
+                status=JobStatus.COMPLETED,
+                created_at=ts,
+                updated_at=fresh_time,
+                expires_at=future_expiry,
+            )
+        for idx in range(120):
+            ts = older_time + timedelta(seconds=idx)
+            db.add(
+                PrintJob(
+                    job_code=f"JOB-NOITEM-{idx}",
+                    shop_id=shop.id,
+                    status=JobStatus.COMPLETED,
+                    total_amount=Decimal("10.00"),
+                    currency="INR",
+                    file_deleted=False,
+                    created_at=ts,
+                    updated_at=ts,
+                )
+            )
+        # Cleanable job created AFTER the 520 uncleanable rows
+        j_target, _ = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-TARGET-CLEAN",
+            status=JobStatus.COMPLETED,
+            created_at=cleanable_time,
+            updated_at=cleanable_time,
+            expires_at=cleanable_time,
+        )
+        target_id = j_target.id
+        db.commit()
+
+    deleted_paths: list[str] = []
+
+    class SpyNoopStorage:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            deleted_paths.append(stored_ref)
+
+    select_statements: list[str] = []
+    engine = db_session_factory.kw["bind"]
+
+    def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            select_statements.append(statement)
+
+    caplog.set_level(logging.INFO)
+    event.listen(engine, "before_cursor_execute", _before_cursor_execute)
+    try:
+        with db_session_factory() as db:
+            cleaned = cleanup_expired_files(db, now=now, storage=SpyNoopStorage())
+            assert cleaned == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_cursor_execute)
+
+    assert deleted_paths == ["uploads/JOB-TARGET-CLEAN.pdf"]
+    assert len(select_statements) == 2
+    assert (
+        sum(1 for sql in select_statements if sql.lstrip().startswith("SELECT print_job_items."))
+        == 1
+    )
+    assert any(
+        "jobs_examined=1" in rec.getMessage() and "zero_item_jobs=excluded_in_sql" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    with db_session_factory() as db:
+        refreshed = db.scalar(select(PrintJob).where(PrintJob.id == target_id))
+        assert refreshed is not None and refreshed.file_deleted is True
+
+
+def test_cleanup_multi_file_failure_counts_one_attempt_per_run_and_lists_all_failed_files(
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    from app.scripts.cleanup_files import MAX_FILE_DELETE_ATTEMPTS
+
+    now = datetime.now(timezone.utc)
+    old_time = now - timedelta(days=3)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "mfail1")
+        job = PrintJob(
+            job_code="JOB-MFAIL",
+            shop_id=shop.id,
+            status=JobStatus.COMPLETED,
+            total_amount=Decimal("30.00"),
+            currency="INR",
+            file_deleted=False,
+            created_at=old_time,
+            updated_at=old_time,
+        )
+        db.add(job)
+        db.flush()
+        for fname in ("fail-a.pdf", "fail-b.pdf", "fail-c.pdf"):
+            db.add(
+                PrintJobItem(
+                    print_job_id=job.id,
+                    shop_id=shop.id,
+                    original_filename=fname,
+                    stored_filename=fname,
+                    storage_path=f"uploads/{fname}",
+                    file_size_bytes=123,
+                    sha256_hash="2" * 64,
+                    expires_at=old_time,
+                )
+            )
+        job_id = job.id
+        db.commit()
+
+    delete_calls: list[str] = []
+
+    class AlwaysFailStorage:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            delete_calls.append(stored_ref)
+            if stored_ref.endswith("fail-b.pdf"):
+                raise RuntimeError("transient error on b")
+            raise StorageError("persistent storage failure")
+
+    # Runs 1..4 increment by 1 each run (not by 3!)
+    for run in range(1, MAX_FILE_DELETE_ATTEMPTS):
+        with db_session_factory() as db:
+            assert cleanup_expired_files(db, now=now, storage=AlwaysFailStorage()) == 0
+        with db_session_factory() as db:
+            refreshed = db.scalar(select(PrintJob).where(PrintJob.id == job_id))
+            logs = db.scalars(select(PrintJobLog).where(PrintJobLog.print_job_id == job_id)).all()
+            assert refreshed is not None
+            assert refreshed.file_delete_attempts == run
+            assert refreshed.file_deleted is False
+            assert len(logs) == 0
+
+    # Run 5 hits the cap and writes one cap log listing all three failing files and error classes
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=AlwaysFailStorage()) == 0
+
+    with db_session_factory() as db:
+        refreshed = db.scalar(select(PrintJob).where(PrintJob.id == job_id))
+        logs = db.scalars(select(PrintJobLog).where(PrintJobLog.print_job_id == job_id)).all()
+        assert refreshed is not None
+        assert refreshed.file_delete_attempts == MAX_FILE_DELETE_ATTEMPTS
+        assert refreshed.file_deleted is False
+        assert len(logs) == 1
+        msg = logs[0].message
+        assert "fail-a.pdf (StorageError)" in msg
+        assert "fail-b.pdf (RuntimeError)" in msg
+        assert "fail-c.pdf (StorageError)" in msg
+
+    # Run 6 skips the retired job
+    calls_before = len(delete_calls)
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=AlwaysFailStorage()) == 0
+    assert len(delete_calls) == calls_before
+
+
+def test_cleanup_pending_job_hitting_cap_logs_original_pending_status(
+    db_session_factory: sessionmaker[Session],
+) -> None:
+    from app.scripts.cleanup_files import MAX_FILE_DELETE_ATTEMPTS
+
+    now = datetime.now(timezone.utc)
+    stale_time = now - timedelta(hours=30)
+
+    with db_session_factory() as db:
+        shop = _seed_cleanup_shop(db, "pendcap")
+        job, _ = _seed_job_with_item(
+            db,
+            shop,
+            code="JOB-PEND-CAP",
+            status=JobStatus.PENDING,
+            created_at=stale_time,
+            updated_at=stale_time,
+            expires_at=stale_time,
+        )
+        job.file_delete_attempts = MAX_FILE_DELETE_ATTEMPTS - 1
+        job_id = job.id
+        db.commit()
+
+    class AlwaysFailStorage:
+        def save(self, object_key, data, *, content_type="application/octet-stream"):
+            return object_key
+
+        def open_stream(self, stored_ref, *, chunk_size=65536):
+            return iter(())
+
+        def exists(self, stored_ref):
+            return True
+
+        def delete(self, stored_ref: str) -> None:
+            raise StorageError("delete failed on pending job")
+
+    with db_session_factory() as db:
+        assert cleanup_expired_files(db, now=now, storage=AlwaysFailStorage()) == 0
+
+    with db_session_factory() as db:
+        refreshed = db.scalar(select(PrintJob).where(PrintJob.id == job_id))
+        logs = db.scalars(
+            select(PrintJobLog)
+            .where(PrintJobLog.print_job_id == job_id)
+            .order_by(PrintJobLog.created_at.asc())
+        ).all()
+        assert refreshed is not None
+        assert refreshed.status == JobStatus.EXPIRED
+        assert refreshed.file_delete_attempts == MAX_FILE_DELETE_ATTEMPTS
+        assert refreshed.file_deleted is False
+        assert len(logs) == 2
+        cap_log = [log for log in logs if "Permanent file deletion failure" in log.message][0]
+        assert cap_log.previous_status == JobStatus.PENDING.value
+        assert cap_log.new_status == JobStatus.EXPIRED.value
